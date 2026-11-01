@@ -157,6 +157,71 @@ def test_stage6_deduplicates_current_input_and_only_writes_artifacts(
     assert list(target.rglob("*.html")) == []
 
 
+def test_stage6_progress_counts_only_prepared_packages(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, checkpoint, _target, output_dir = _stage6_config(tmp_path)
+    first_finding = _finding(
+        id="H-01",
+        title="First disclosure",
+        location="src/first.c:10",
+        data_flow_trace={"entry_point": "first", "root_path": "src/first.c", "sink": "sink-one"},
+        trigger="Trigger one",
+    )
+    second_finding = _finding(
+        id="H-02",
+        title="Second disclosure",
+        location="src/second.c:20",
+        data_flow_trace={"entry_point": "second", "root_path": "src/second.c", "sink": "sink-two"},
+        trigger="Trigger two",
+    )
+    _write_stage4(output_dir, "H-01", first_finding)
+    _write_stage4(output_dir, "H-02", second_finding)
+    first = _write_stage5(output_dir, "H-01")
+    second = _write_stage5(output_dir, "H-02")
+
+    async def fake_run_disclosure(
+        report_path: str, config: AuditConfig, *_args: object
+    ) -> str | None:
+        vuln_id = Path(report_path).parent.name
+        if vuln_id == "H-02":
+            raise ValueError("disclosure failed")
+        report = (
+            Path(config.output_dir)
+            / "stage6-disclosures"
+            / vuln_id
+            / "disclosure"
+            / "report.md"
+        )
+        report.parent.mkdir(parents=True)
+        report.write_text("# Disclosure\n", encoding="utf-8")
+        return str(report)
+
+    class Progress:
+        def __init__(self) -> None:
+            self.updates: list[dict[str, object]] = []
+
+        def update(self, **values: object) -> None:
+            self.updates.append(values)
+
+    monkeypatch.setattr(stage6, "_run_disclosure", fake_run_disclosure)
+    progress = Progress()
+
+    result = asyncio.run(
+        stage6.run_stage6(
+            [str(first), str(second)], config, checkpoint, progress=progress
+        )
+    )
+
+    assert len(result) == 1
+    assert progress.updates[-1] == {
+        "items_done": 1,
+        "items_total": 2,
+        "detail": "Prepared 1/2 disclosure packages",
+    }
+    assert any("stage6:H-02" in error for error in config.task_errors)
+
+
 def test_stage6_handles_missing_stage4_with_report_fallback(
     tmp_path: Path, monkeypatch
 ) -> None:

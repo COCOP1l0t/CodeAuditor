@@ -76,9 +76,15 @@ async def run_parallel_limited(
     items: list[T],
     concurrency: int,
     worker: Callable[[T, int], Coroutine[Any, Any, R]],
-    on_complete: Callable[[int, T], Any] | None = None,
+    on_complete: Callable[[int, T, str, R | None], Any] | None = None,
 ) -> list[tuple[str, R | None, Exception | None]]:
-    """Run worker on each item with bounded concurrency. Returns (status, value, error) triples."""
+    """Run worker on each item with bounded concurrency.
+
+    ``on_complete`` receives ``(index, item, status, value)`` only after a task
+    has actually settled into ``fulfilled`` or ``rejected``. Cancelled tasks do
+    not report completion, so callers cannot mistake cancellation for success.
+    The returned list uses the same ``(status, value, error)`` triples as before.
+    """
     if not items:
         return []
 
@@ -87,14 +93,27 @@ async def run_parallel_limited(
 
     async def run_one(index: int, item: T) -> None:
         async with sem:
+            settled = False
+            status = "pending"
+            value: R | None = None
+            error: Exception | None = None
             try:
                 value = await worker(item, index)
-                results[index] = ("fulfilled", value, None)
+                status = "fulfilled"
+                settled = True
+            except asyncio.CancelledError:
+                # A cancelled stage must not publish a successful/failed task
+                # completion. The stage lifecycle reporter handles cancellation.
+                raise
             except Exception as exc:
-                results[index] = ("rejected", None, exc)
+                status = "rejected"
+                error = exc
+                settled = True
             finally:
-                if on_complete is not None:
-                    completed = on_complete(index, item)
+                if settled:
+                    results[index] = (status, value, error)
+                if settled and on_complete is not None:
+                    completed = on_complete(index, item, status, value)
                     if inspect.isawaitable(completed):
                         await completed
 

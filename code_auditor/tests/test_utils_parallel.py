@@ -50,7 +50,7 @@ def test_collect_parallel_results_handles_empty_results() -> None:
 
 
 def test_run_parallel_limited_reports_each_completion() -> None:
-    completed: list[tuple[int, str]] = []
+    completed: list[tuple[int, str, str, str | None]] = []
 
     async def worker(item: str, index: int) -> str:
         if item == "bad":
@@ -62,7 +62,9 @@ def test_run_parallel_limited_reports_each_completion() -> None:
             ["a", "bad", "c"],
             2,
             worker,
-            on_complete=lambda index, item: completed.append((index, item)),
+            on_complete=lambda index, item, status, value: completed.append(
+                (index, item, status, value)
+            ),
         )
     )
 
@@ -71,4 +73,40 @@ def test_run_parallel_limited_reports_each_completion() -> None:
         "rejected",
         "fulfilled",
     ]
-    assert sorted(completed) == [(0, "a"), (1, "bad"), (2, "c")]
+    assert sorted(completed) == [
+        (0, "a", "fulfilled", "A"),
+        (1, "bad", "rejected", None),
+        (2, "c", "fulfilled", "C"),
+    ]
+
+
+def test_run_parallel_limited_does_not_report_cancelled_tasks() -> None:
+    completed: list[tuple[int, str, str, object]] = []
+    started = asyncio.Event()
+
+    async def worker(item: str, _index: int) -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return item
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            run_parallel_limited(
+                ["a", "b"],
+                2,
+                worker,
+                on_complete=lambda index, item, status, value: completed.append(
+                    (index, item, status, value)
+                ),
+            )
+        )
+        await started.wait()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(scenario())
+
+    assert completed == []

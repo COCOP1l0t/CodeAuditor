@@ -121,6 +121,8 @@ async def stage_span(
         yield progress
     except BaseException as exc:
         state_store.fail(stage, exc)
+        if reporter and hasattr(reporter, "fail_stage"):
+            reporter.fail_stage(stage, exc)
         raise
     else:
         state_store.complete(stage)

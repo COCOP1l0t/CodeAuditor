@@ -419,14 +419,17 @@ async def run_stage4(
 
     completed = 0
 
-    def task_complete(index: int, finding_path: str) -> None:
+    def task_complete(
+        index: int, finding_path: str, status: str, value: object
+    ) -> None:
+        del index, finding_path, status, value
         nonlocal completed
         completed += 1
         if progress is not None:
             progress.update(
                 items_done=completed,
                 items_total=len(finding_files),
-                detail=f"Evaluated {completed}/{len(finding_files)} findings",
+                detail=f"Processed {completed}/{len(finding_files)} findings",
             )
 
     results = await run_parallel_limited(

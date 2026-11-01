@@ -80,6 +80,26 @@ def test_progress_reporter_publishes_stage_events() -> None:
     assert snapshot[0]["items_done"] == 3
 
 
+def test_progress_reporter_marks_cancelled_stage_failed() -> None:
+    bus = EventBus()
+    reporter = WebProgressReporter(bus)
+
+    reporter.begin_stage(6, "Preparing disclosures")
+    reporter.stage_progress(6, items_done=14, items_total=15, detail="14/15")
+    reporter.fail_stage(6, asyncio.CancelledError())
+
+    events = bus.backlog()
+    assert events[-1]["type"] == "stage"
+    assert events[-1]["status"] == "failed"
+    assert events[-1]["detail"] == "Stage cancelled"
+
+    snapshot = reporter.snapshot()
+    assert snapshot[0]["status"] == "failed"
+    assert snapshot[0]["items_done"] == 14
+    assert snapshot[0]["items_total"] == 15
+    assert snapshot[0]["error"] == "CancelledError: "
+
+
 def _log_record(msg: str, args: tuple = (), level: int = logging.INFO):
     return logging.LogRecord(
         name="code_auditor.test",

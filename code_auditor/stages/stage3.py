@@ -138,14 +138,17 @@ async def run_stage3(
 
     completed = 0
 
-    def task_complete(index: int, unit: AnalysisUnit) -> None:
+    def task_complete(
+        index: int, unit: AnalysisUnit, status: str, value: object
+    ) -> None:
+        del index, unit, status, value
         nonlocal completed
         completed += 1
         if progress is not None:
             progress.update(
                 items_done=completed,
                 items_total=total,
-                detail=f"Analyzed {completed}/{total} analysis units",
+                detail=f"Processed {completed}/{total} analysis units",
             )
 
     results = await run_parallel_limited(

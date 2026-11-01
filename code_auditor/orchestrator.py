@@ -270,6 +270,8 @@ class ProgressReporter(Protocol):
 
     def end_stage(self, stage: int) -> None: ...
 
+    def fail_stage(self, stage: int, error: BaseException) -> None: ...
+
 
 def _select_stage5_vulnerabilities(
     vuln_files: list[str], *, full_analysis: bool = False

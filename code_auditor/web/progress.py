@@ -1,9 +1,9 @@
 """Event bus, log capture, and progress reporting for the CodeAuditor web UI.
 
 ``WebProgressReporter`` implements the ``run_audit`` progress protocol with
-``begin_stage`` / ``stage_progress`` /
-``end_stage`` and publishes events to a per-job ``EventBus``, which streams
-them to browsers over per-job SSE endpoints. Log records from the
+``begin_stage`` / ``stage_progress`` / ``end_stage`` / ``fail_stage`` and
+publishes events to a per-job ``EventBus``, which streams them to browsers
+over per-job SSE endpoints. Log records from the
 ``code_auditor`` logger are captured by a single process-wide
 ``WebLogHandler`` and routed to the owning job's bus via the
 ``CURRENT_JOB_KEY`` context variable (set by the job manager before spawning
@@ -281,6 +281,25 @@ class WebProgressReporter:
             {"type": "stage", "stage": stage, "status": "done", "detail": state.detail}
         )
 
+    def fail_stage(self, stage: int, error: BaseException) -> None:
+        state = self._stages.setdefault(stage, StageStatus(stage=stage))
+        state.status = "failed"
+        state.ended_at = time.time()
+        state.error = f"{type(error).__name__}: {error}"[:2000]
+        if isinstance(error, asyncio.CancelledError):
+            state.detail = "Stage cancelled"
+        else:
+            state.detail = f"Stage failed: {type(error).__name__}: {error}"[:2000]
+        self._bus.publish(
+            {
+                "type": "stage",
+                "stage": stage,
+                "status": "failed",
+                "detail": state.detail,
+                "error": state.error,
+            }
+        )
+
     def snapshot(self) -> list[dict]:
         return [
             {
@@ -289,6 +308,7 @@ class WebProgressReporter:
                 "detail": state.detail,
                 "items_done": state.items_done,
                 "items_total": state.items_total,
+                "error": state.error,
                 "elapsed": round(
                     (state.ended_at or time.time()) - (state.started_at or 0.0), 1
                 )

@@ -78,6 +78,36 @@ async def test_stage_span_persists_done_state_and_progress(tmp_path: Path) -> No
     ]
 
 
+async def test_stage_span_reports_failure_to_reporter(tmp_path: Path) -> None:
+    class Reporter:
+        def __init__(self) -> None:
+            self.events: list[tuple] = []
+
+        def begin_stage(self, stage: int, description: str) -> None:
+            self.events.append(("begin", stage, description))
+
+        def end_stage(self, stage: int) -> None:
+            self.events.append(("end", stage))
+
+        def fail_stage(self, stage: int, error: BaseException) -> None:
+            self.events.append(("fail", stage, type(error).__name__))
+
+    reporter = Reporter()
+    store = StageStateStore(str(tmp_path))
+    config = AuditConfig(target=str(tmp_path), output_dir=str(tmp_path))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        async with stage_span(
+            config, reporter, store, 6, "Testing stage failure"
+        ):
+            raise RuntimeError("boom")
+
+    persisted = read_stage_state(str(tmp_path))
+    assert persisted[6]["status"] == "failed"
+    assert persisted[6]["error"] == "RuntimeError: boom"
+    assert reporter.events[-1] == ("fail", 6, "RuntimeError")
+
+
 def test_stage_state_resume_preserves_completed_timing(tmp_path: Path) -> None:
     store = StageStateStore(str(tmp_path))
     store.begin(1, "research")

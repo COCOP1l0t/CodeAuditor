@@ -417,16 +417,20 @@ async def run_stage5(
 
     logger.info("Stage 5: Reproducing %d verified vulnerabilities.", len(vuln_files))
 
-    completed = 0
+    reproduced = 0
 
-    def task_complete(index: int, vuln_file: str) -> None:
-        nonlocal completed
-        completed += 1
+    def task_complete(
+        index: int, vuln_file: str, status: str, value: object
+    ) -> None:
+        del index, vuln_file
+        nonlocal reproduced
+        if status == "fulfilled" and value:
+            reproduced += 1
         if progress is not None:
             progress.update(
-                items_done=completed,
+                items_done=reproduced,
                 items_total=len(vuln_files),
-                detail=f"Reproduced {completed}/{len(vuln_files)} vulnerabilities",
+                detail=f"Reproduced {reproduced}/{len(vuln_files)} vulnerabilities",
             )
 
     results = await run_parallel_limited(

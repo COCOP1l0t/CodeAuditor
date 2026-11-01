@@ -815,16 +815,23 @@ async def run_stage6(
         len(candidates),
     )
 
-    completed = 0
+    prepared = 0
 
-    def task_complete(index: int, candidate: _DisclosureCandidate) -> None:
-        nonlocal completed
-        completed += 1
+    def task_complete(
+        index: int,
+        candidate: _DisclosureCandidate,
+        status: str,
+        value: object,
+    ) -> None:
+        del index, candidate
+        nonlocal prepared
+        if status == "fulfilled" and value:
+            prepared += 1
         if progress is not None:
             progress.update(
-                items_done=completed,
+                items_done=prepared,
                 items_total=len(candidates),
-                detail=f"Prepared {completed}/{len(candidates)} disclosure packages",
+                detail=f"Prepared {prepared}/{len(candidates)} disclosure packages",
             )
 
     results = await run_parallel_limited(

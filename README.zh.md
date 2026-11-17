@@ -139,6 +139,8 @@ CodeAuditor 帮助发现和披露的漏洞：
 | CVE-2026-61406 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.5 | Medium | [#3899](https://gitlab.com/qemu-project/qemu/-/work_items/3899) |
 | CVE-2026-61476 | [QEMU](https://gitlab.com/qemu-project/qemu) | 4.4 | Medium | [#3875](https://gitlab.com/qemu-project/qemu/-/work_items/3875) |
 | CVE-2026-63324 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3984](https://gitlab.com/qemu-project/qemu/-/work_items/3984) |
+| CVE-2026-124559 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3796](https://gitlab.com/qemu-project/qemu/-/work_items/3796) |
+| CVE-2026-126657 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3815](https://gitlab.com/qemu-project/qemu/-/work_items/3815) |
 | CVE-2026-53701 | [GStreamer](https://gitlab.freedesktop.org/gstreamer/gstreamer) | 6.5 | Medium | [#5035](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/work_items/5035) |
 | CVE-2026-53702 | [GStreamer](https://gitlab.freedesktop.org/gstreamer/gstreamer) | 6.5 | Medium | [#5036](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/work_items/5036) |
 | CVE-2026-53703 | [GStreamer](https://gitlab.freedesktop.org/gstreamer/gstreamer) | 7.1 | High | [#5038](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/work_items/5038) |

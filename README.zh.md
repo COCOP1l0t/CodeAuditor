@@ -125,7 +125,7 @@ CodeAuditor 帮助发现和披露的漏洞：
 | CVE-2026-40312 | [ImageMagick](https://github.com/ImageMagick/ImageMagick) | 5.5 | Medium | [GitHub](https://github.com/ImageMagick/ImageMagick) |
 | CVE-2026-40385 | [libexif](https://github.com/libexif/libexif) | 7.1 | High | [GitHub](https://github.com/libexif/libexif) |
 | CVE-2026-40386 | [libexif](https://github.com/libexif/libexif) | 7.1 | High | [GitHub](https://github.com/libexif/libexif) |
-| CVE-2026-7180 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [GitLab](https://gitlab.com/qemu-project/qemu) |
+| CVE-2026-7180 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3729](https://gitlab.com/qemu-project/qemu/-/work_items/3729) |
 | CVE-2026-8341 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.5 | Medium | [#3750](https://gitlab.com/qemu-project/qemu/-/work_items/3750) |
 | CVE-2026-8343 | [QEMU](https://gitlab.com/qemu-project/qemu) | 5.3 | Medium | [#3791](https://gitlab.com/qemu-project/qemu/-/work_items/3791) [#3807](https://gitlab.com/qemu-project/qemu/-/work_items/3807) [#3827](https://gitlab.com/qemu-project/qemu/-/work_items/3827) |
 | CVE-2026-8348 | [QEMU](https://gitlab.com/qemu-project/qemu) | 4.4 | Medium | [#3810](https://gitlab.com/qemu-project/qemu/-/work_items/3810) |
@@ -133,18 +133,20 @@ CodeAuditor 帮助发现和披露的漏洞：
 | CVE-2026-15705 | [QEMU](https://gitlab.com/qemu-project/qemu) | 5.3 | Medium | [#3808](https://gitlab.com/qemu-project/qemu/-/work_items/3808) |
 | CVE-2026-41437 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3711](https://gitlab.com/qemu-project/qemu/-/work_items/3711) |
 | CVE-2026-41439 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3714](https://gitlab.com/qemu-project/qemu/-/work_items/3714) |
-| CVE-2026-48914 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.7 | Medium | [GitLab](https://gitlab.com/qemu-project/qemu) |
+| CVE-2026-48914 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.7 | Medium | [#3855](https://gitlab.com/qemu-project/qemu/-/work_items/3855) |
 | CVE-2026-48915 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.1 | Medium | [#3857](https://gitlab.com/qemu-project/qemu/-/work_items/3857) |
+| CVE-2026-61404 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3885](https://gitlab.com/qemu-project/qemu/-/work_items/3885) |
 | CVE-2026-61405 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.0 | Medium | [#3890](https://gitlab.com/qemu-project/qemu/-/work_items/3890) |
 | CVE-2026-61406 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.5 | Medium | [#3899](https://gitlab.com/qemu-project/qemu/-/work_items/3899) |
 | CVE-2026-61476 | [QEMU](https://gitlab.com/qemu-project/qemu) | 4.4 | Medium | [#3875](https://gitlab.com/qemu-project/qemu/-/work_items/3875) |
 | CVE-2026-63324 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3984](https://gitlab.com/qemu-project/qemu/-/work_items/3984) |
-| CVE-2026-124559 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3796](https://gitlab.com/qemu-project/qemu/-/work_items/3796) |
-| CVE-2026-126657 | [QEMU](https://gitlab.com/qemu-project/qemu) | / | / | [#3815](https://gitlab.com/qemu-project/qemu/-/work_items/3815) |
+| CVE-2026-124559 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.5 | Medium | [#3796](https://gitlab.com/qemu-project/qemu/-/work_items/3796) |
+| CVE-2026-126657 | [QEMU](https://gitlab.com/qemu-project/qemu) | 6.5 | Medium | [#3815](https://gitlab.com/qemu-project/qemu/-/work_items/3815) |
 | CVE-2026-53701 | [GStreamer](https://gitlab.freedesktop.org/gstreamer/gstreamer) | 6.5 | Medium | [#5035](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/work_items/5035) |
 | CVE-2026-53702 | [GStreamer](https://gitlab.freedesktop.org/gstreamer/gstreamer) | 6.5 | Medium | [#5036](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/work_items/5036) |
 | CVE-2026-53703 | [GStreamer](https://gitlab.freedesktop.org/gstreamer/gstreamer) | 7.1 | High | [#5038](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/work_items/5038) |
 | CVE-2026-53704 | [GStreamer](https://gitlab.freedesktop.org/gstreamer/gstreamer) | 7.1 | High | [#5039](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/work_items/5039) |
+| CVE-2026-126397 | [vLLM](https://github.com/vllm-project/vllm) | 7.5 | High | [GHSA-9g3c-x747-c6wr](https://github.com/vllm-project/vllm/security/advisories/GHSA-9g3c-x747-c6wr) |
 
 ## 负责任的使用
 

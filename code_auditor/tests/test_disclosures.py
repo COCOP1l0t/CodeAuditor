@@ -204,7 +204,15 @@ def test_stage6_progress_counts_only_prepared_packages(
         def update(self, **values: object) -> None:
             self.updates.append(values)
 
+    async def keep_all_candidates(
+        candidates: list[object], _existing: object, _config: object
+    ) -> list[object]:
+        return list(candidates)
+
     monkeypatch.setattr(stage6, "_run_disclosure", fake_run_disclosure)
+    # This test exercises progress accounting, not semantic dedupe.  Keep both
+    # candidates so a model-backed duplicate decision cannot collapse the count.
+    monkeypatch.setattr(stage6, "_filter_semantic_duplicates", keep_all_candidates)
     progress = Progress()
 
     result = asyncio.run(

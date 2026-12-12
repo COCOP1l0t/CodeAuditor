@@ -104,6 +104,8 @@ Interrupted Web jobs are resumed automatically by default. Set `CODE_AUDITOR_AUT
 
 Stage 5 reproduces **Critical and High** findings by default. Enable **Full analysis** in New Audit, or set `CODE_AUDITOR_FULL_ANALYSIS=1`, to reproduce every severity. `CODE_AUDITOR_MAX_STAGE5_VULNS` can cap PoC work and `CODE_AUDITOR_MIN_STAGE5_CVSS` can apply an additional threshold. Stage 6 validates disclosure artifacts and performs one bounded delivery repair when only packaging defects remain.
 
+The audit orchestrator defaults to the legacy seven-stage path. Set `CODE_AUDITOR_PLANNER=static` to run the same stages through the planner + worker scheduler; both modes share stage adapters, checkpoints, artifact writers, and progress reporting.
+
 ## Development
 
 ```bash

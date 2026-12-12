@@ -401,6 +401,17 @@ def _backfill_stage4_markers(
         logger.info("Stage 4: Backfilled %d markers from exact pending files.", backfilled)
 
 
+async def finalize_stage4_pending(
+    pending_paths: list[str],
+    config: AuditConfig,
+) -> list[str]:
+    """Run semantic deduplication, exact deduplication, and ID assignment."""
+    confirmed_pending = await _semantic_dedupe_pending(list(pending_paths), config)
+    final_paths = _assign_ids_and_finalize(confirmed_pending, config)
+    logger.info("Stage 4 complete. Final findings: %s", len(final_paths))
+    return final_paths
+
+
 async def run_stage4(
     finding_files: list[str],
     config: AuditConfig,
@@ -456,8 +467,4 @@ async def run_stage4(
             detail="Semantically deduplicating confirmed findings",
         )
 
-    confirmed_pending = await _semantic_dedupe_pending(confirmed_pending, config)
-
-    final_paths = _assign_ids_and_finalize(confirmed_pending, config)
-    logger.info("Stage 4 complete. Final findings: %s", len(final_paths))
-    return final_paths
+    return await finalize_stage4_pending(confirmed_pending, config)

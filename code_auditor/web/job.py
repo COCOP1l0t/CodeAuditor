@@ -1036,6 +1036,8 @@ class AuditJob:
                 ):
                     self.store.update_run_output_dir(self.run_id, config.output_dir)
             assert config is not None
+            config.planner_store = self.store
+            config.audit_run_id = self.run_id
             # Repository identity collection invokes several synchronous Git
             # commands.  This task is scheduled before the start endpoint has
             # necessarily flushed its 202 response, so never run that work on

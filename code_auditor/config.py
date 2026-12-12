@@ -171,6 +171,10 @@ class AuditConfig:
     # run-level recorder every invocation registers its child document with.
     trajectory_root_dir: str | None = field(default=None, repr=False)
     trajectory_root: Any = field(default=None, repr=False)
+    # Runtime-only planner journal sink (the Web history store) and its run id.
+    # CLI runs leave both unset; planner bookkeeping is then best-effort logs.
+    planner_store: Any = field(default=None, repr=False)
+    audit_run_id: int | None = field(default=None, repr=False)
 
 
 def local_claude_model(

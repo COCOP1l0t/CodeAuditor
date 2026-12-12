@@ -1,18 +1,14 @@
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from .checkpoint import CheckpointManager
+from .checkpoint import CheckpointManager, _decode_marker_name
 from .config import AuditConfig, resolve_agent_model
-from .layout import stage1_paths
+from .layout import markers_dir
 from .logger import get_logger
-from .repos import cleanup_poc_worktree, ensure_poc_worktree
-from .runtime_capabilities import require_stage56_execution
-from .stage_runtime import stage_span
+from .observations import render_observations_mirror
 from .stage_state import StageStateStore
 from .stages.stage0 import run_setup
 from .stages.stage1 import run_stage1
@@ -21,6 +17,45 @@ from .stages.stage3 import run_stage3
 from .stages.stage4 import run_stage4
 from .stages.stage5 import run_stage5
 from .stages.stage6 import run_stage6
+from .planner import (
+    Budget,
+    DispatchPolicy,
+    DynamicPlanner,
+    FineGrainedPlanner,
+    ModelPool,
+    OutboxAction,
+    OutboxGate,
+    PlannerJournal,
+    RunBlackboard,
+    RunContext,
+    Scheduler,
+    StageOps,
+    StaticPipelinePlanner,
+    UsageLedger,
+    build_workers,
+    finish_audit,
+    pipeline_intents,
+    resolve_fine_stages,
+    resolve_planner_mode,
+)
+from .planner.adapters import (
+    StageLifecycleCoordinator,
+    build_fine_workers,
+    default_dedupe_stage4,
+    default_evaluate_finding,
+    default_hunt_unit,
+    default_reproduce_vuln,
+    run_context_stage,
+    run_decompose_stage,
+    run_disclose_stage,
+    run_evaluate_stage,
+    run_hunt_stage,
+    run_reproduce_stage,
+    run_setup_stage,
+)
+from .planner.policy import (
+    select_stage5_vulnerabilities as _select_stage5_vulnerabilities,
+)
 from .trajectory import (
     BLOBS_DIRNAME,
     ROOT_FILENAME,
@@ -273,62 +308,6 @@ class ProgressReporter(Protocol):
     def fail_stage(self, stage: int, error: BaseException) -> None: ...
 
 
-def _select_stage5_vulnerabilities(
-    vuln_files: list[str], *, full_analysis: bool = False
-) -> list[str]:
-    """Select Stage 5 targets, defaulting to Critical/High findings only.
-
-    Full analysis reproduces every evaluated vulnerability. The opt-in
-    environment budget can further cap or raise the CVSS threshold.
-    """
-    try:
-        max_items = int(os.environ.get("CODE_AUDITOR_MAX_STAGE5_VULNS", "0"))
-    except ValueError:
-        max_items = 0
-    try:
-        min_score = float(os.environ.get("CODE_AUDITOR_MIN_STAGE5_CVSS", "0"))
-    except ValueError:
-        min_score = 0.0
-    env_full = os.environ.get("CODE_AUDITOR_FULL_ANALYSIS", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    include_all = full_analysis or env_full
-    ranked: list[tuple[int, float, str]] = []
-    for index, path in enumerate(vuln_files):
-        severity = ""
-        score = 0.0
-        try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                severity = str(data.get("severity") or "").strip().lower()
-                score = float(data.get("cvss_score") or 0)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            pass
-        if not include_all and severity not in {"critical", "high"} and score < 7.0:
-            continue
-        if score < min_score:
-            continue
-        ranked.append((index, score, path))
-    if max_items > 0:
-        ranked.sort(key=lambda item: (-item[1], item[0]))
-        ranked = ranked[:max_items]
-    selected = [path for _index, _score, path in ranked]
-    mode = "full" if include_all else "Critical/High"
-    logger.info(
-        "Stage 5 selection (%s) selected %d/%d vulnerabilities "
-        "(min CVSS %.1f, max items %d).",
-        mode,
-        len(selected),
-        len(vuln_files),
-        min_score,
-        max_items,
-    )
-    return selected
-
-
 async def run_audit(
     config: AuditConfig,
     reporter: ProgressReporter | None = None,
@@ -345,151 +324,21 @@ async def _run_audit_stages(
     config: AuditConfig,
     reporter: ProgressReporter | None = None,
 ) -> None:
-    checkpoint = CheckpointManager(config.output_dir, config.resume)
-    stage_state = StageStateStore(config.output_dir)
-    stage_state.reset(preserve_completed=config.resume)
-    if config.resume:
-        # Stage 6 is terminal and may be retried after a validation failure.
-        # Keep stages 0-5 timings, but never leave Stage 6 marked done while its
-        # failed disclosure tasks are running again.
-        stage_state.clear(6)
-        logger.info("Resume mode enabled. Existing output files and markers will be reused.")
+    context = _prepare_run_context(config, reporter)
+    mode = resolve_planner_mode()
+    if mode == "static":
+        logger.info("Planner mode: static (P0 pipeline planner).")
+        await _run_static_pipeline(context)
+    elif mode == "fine":
+        logger.info("Planner mode: fine (per-item fine-grained planner).")
+        await _run_fine_pipeline(context)
+    elif mode == "dynamic":
+        logger.info("Planner mode: dynamic (event-driven dynamic planner).")
+        await _run_fine_pipeline(context, dynamic=True)
+    else:
+        await _run_legacy_pipeline(context)
 
-    async with stage_span(
-        config, reporter, stage_state, 0, "Setting up output directory"
-    ):
-        await run_setup(config)
-
-    async with stage_span(
-        config, reporter, stage_state, 1, "Researching security context"
-    ):
-        stage1_out = await run_stage1(config, checkpoint)
-
-    # Resolve directive paths (from stage1 output or default locations)
-    stage1 = stage1_paths(config.output_dir)
-    auditing_focus_path = (
-        stage1_out.auditing_focus_path if stage1_out
-        else stage1["focus"]
-    )
-    vuln_criteria_path = (
-        stage1_out.vuln_criteria_path if stage1_out
-        else stage1["criteria"]
-    )
-
-    async with stage_span(
-        config, reporter, stage_state, 2, "Decomposing codebase"
-    ) as progress:
-        analysis_units = await run_stage2(config, checkpoint, auditing_focus_path)
-        if not analysis_units:
-            raise RuntimeError("Stage 2 produced no analysis units.")
-        progress.update(
-            items_done=len(analysis_units),
-            items_total=len(analysis_units),
-            detail=f"{len(analysis_units)} analysis units found",
-        )
-
-    # Stage 3: bug discovery per AU
-    total_aus = len(analysis_units)
-    async with stage_span(
-        config,
-        reporter,
-        stage_state,
-        3,
-        f"Discovering bugs across {total_aus} AUs",
-    ) as progress:
-        bug_files = await run_stage3(
-            analysis_units,
-            config,
-            checkpoint,
-            auditing_focus_path,
-            vuln_criteria_path,
-            progress=progress,
-        )
-        progress.update(
-            items_done=total_aus,
-            items_total=total_aus,
-            detail=f"{len(bug_files)} findings",
-        )
-
-    # Stage 4: evaluate findings
-    async with stage_span(
-        config,
-        reporter,
-        stage_state,
-        4,
-        f"Evaluating {len(bug_files)} findings",
-    ) as progress:
-        vuln_files = await run_stage4(
-            bug_files, config, checkpoint, vuln_criteria_path, progress=progress
-        )
-        progress.update(
-            items_done=len(vuln_files),
-            items_total=len(bug_files),
-            detail=f"{len(vuln_files)} representative vulnerabilities after semantic dedupe",
-        )
-
-    stage5_vuln_files = _select_stage5_vulnerabilities(
-        vuln_files, full_analysis=config.full_analysis
-    )
-
-    # Stage 5: PoC reproduction per verified vulnerability
-    async with stage_span(
-        config,
-        reporter,
-        stage_state,
-        5,
-        f"Reproducing {len(stage5_vuln_files)} vulnerabilities",
-    ) as progress:
-        if stage5_vuln_files:
-            sandbox_mode = (
-                "docker-networked"
-                if config.sandbox_enabled and config.sandbox_network_enabled
-                else "docker-isolated"
-                if config.sandbox_enabled
-                else "local-worktree"
-            )
-            require_stage56_execution(sandbox_mode, config.sandbox_runtime)
-        if stage5_vuln_files and not config.sandbox_enabled and config.poc_worktree is None:
-            config.poc_worktree = await ensure_poc_worktree(
-                config.target, config.output_dir
-            )
-        stage5_reports = await run_stage5(
-            stage5_vuln_files, config, checkpoint, progress=progress
-        )
-        progress.update(
-            items_done=len(stage5_reports),
-            items_total=len(stage5_vuln_files),
-            detail=f"{len(stage5_reports)} PoCs reproduced",
-        )
-
-    # Stage 6: disclosure preparation per reproduced vulnerability
-    async with stage_span(
-        config,
-        reporter,
-        stage_state,
-        6,
-        f"Preparing {len(stage5_reports)} disclosures",
-    ) as progress:
-        disclosure_reports = await run_stage6(
-            stage5_reports, config, checkpoint, progress=progress
-        )
-        candidate_total = int(
-            getattr(config, "stage6_candidate_total", len(stage5_reports))
-        )
-        progress.update(
-            items_done=len(disclosure_reports),
-            items_total=candidate_total,
-            detail=f"{len(disclosure_reports)} disclosure packages prepared",
-        )
-
-    if not config.sandbox_enabled:
-        # Retained reports/trajectories are independent of the disposable
-        # worktree. Clean it after a terminal Stage 6 result even when some
-        # disclosure sub-tasks failed; otherwise a failed run can leave tens of
-        # gigabytes of rebuild caches behind indefinitely.
-        await cleanup_poc_worktree(
-            config.target, config.output_dir, config.poc_worktree
-        )
+    await finish_audit(context)
 
     if config.task_errors:
         logger.error(
@@ -498,3 +347,289 @@ async def _run_audit_stages(
             "; ".join(config.task_errors),
         )
     logger.info("Audit complete.")
+
+
+def _stage_ops() -> StageOps:
+    return StageOps(
+        setup=run_setup,
+        context=run_stage1,
+        decompose=run_stage2,
+        hunt=run_stage3,
+        evaluate=run_stage4,
+        reproduce=run_stage5,
+        disclose=run_stage6,
+        hunt_unit=default_hunt_unit,
+        evaluate_finding=default_evaluate_finding,
+        dedupe_stage4=default_dedupe_stage4,
+        reproduce_vuln=default_reproduce_vuln,
+    )
+
+
+def _prepare_run_context(
+    config: AuditConfig,
+    reporter: ProgressReporter | None,
+) -> RunContext:
+    checkpoint = CheckpointManager(config.output_dir, config.resume)
+    stage_state = StageStateStore(config.output_dir)
+    stage_state.reset(preserve_completed=config.resume)
+    if config.resume:
+        # Stage 6 is terminal and may be retried after a validation failure.
+        # Keep stages 0-5 timings, but never leave Stage 6 marked done while its
+        # failed disclosure tasks are running again.
+        stage_state.clear(6)
+        logger.info(
+            "Resume mode enabled. Existing output files and markers will be reused."
+        )
+    return RunContext(
+        config=config,
+        checkpoint=checkpoint,
+        stage_state=stage_state,
+        reporter=reporter,
+        ops=_stage_ops(),
+    )
+
+
+async def _run_legacy_pipeline(context: RunContext) -> None:
+    for adapter in (
+        run_setup_stage,
+        run_context_stage,
+        run_decompose_stage,
+        run_hunt_stage,
+        run_evaluate_stage,
+        run_reproduce_stage,
+        run_disclose_stage,
+    ):
+        await adapter(context)
+
+
+async def _run_static_pipeline(context: RunContext) -> None:
+    budget = Budget.from_config(context.config)
+    model_pool = ModelPool.from_config(context.config)
+    usage_ledger = UsageLedger()
+    planner = StaticPipelinePlanner(
+        pipeline_intents(int(getattr(context.config, "audit_run_id", 0) or 0))
+    )
+    journal = PlannerJournal(
+        getattr(context.config, "planner_store", None),
+        getattr(context.config, "audit_run_id", None),
+    )
+    blackboard = RunBlackboard(context, journal=journal)
+    scheduler = Scheduler(
+        planner=planner,
+        workers=build_workers(),
+        blackboard=blackboard,
+        policy=DispatchPolicy(budget),
+        budget=budget,
+        model_pool=model_pool,
+        usage_ledger=usage_ledger,
+    )
+    await scheduler.run()
+    _propose_disclosure_outbox_actions(context, blackboard)
+    _render_run_observations(context.config, blackboard)
+
+
+def _seed_fine_checkpoints(
+    blackboard: RunBlackboard,
+    config: AuditConfig,
+    fine_stages: frozenset[int],
+) -> list[str]:
+    if not config.resume or not fine_stages:
+        return []
+    m_dir = Path(markers_dir(config.output_dir))
+    if not m_dir.is_dir():
+        return []
+    prefixes = tuple(f"stage{stage}:" for stage in sorted(fine_stages))
+    keys: list[str] = []
+    seeded_artifacts: dict[str, list[str]] = {}
+    out_dir = Path(config.output_dir)
+    stage3_dir = out_dir / "stage3-findings"
+    stage4_pending_dir = out_dir / "stage4-vulnerabilities" / "pending"
+    stage5_dir = out_dir / "stage5-pocs"
+
+    for entry in sorted(m_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        decoded = _decode_marker_name(entry.name)
+        if not decoded or not decoded.startswith(prefixes):
+            continue
+        keys.append(decoded)
+        if decoded.startswith("stage3:") and stage3_dir.is_dir():
+            au_id = decoded.split(":", 1)[1]
+            matches = sorted(str(p) for p in stage3_dir.glob(f"{au_id}-F-*.json"))
+            if matches:
+                seeded_artifacts[decoded] = matches
+        elif decoded.startswith("stage4:") and decoded != "stage4:dedupe":
+            fname = decoded.split(":", 1)[1]
+            candidate = stage4_pending_dir / fname
+            if candidate.is_file():
+                seeded_artifacts[decoded] = [str(candidate)]
+        elif decoded.startswith("stage5:") and stage5_dir.is_dir():
+            vuln_id = decoded.split(":", 1)[1]
+            matches = sorted(
+                str(p)
+                for p in stage5_dir.glob(f"*{vuln_id}*.json")
+                if not p.name.endswith("_fp.json")
+            )
+            if matches:
+                seeded_artifacts[decoded] = matches
+    if keys:
+        blackboard.seed_completed_keys(keys, artifacts_by_key=seeded_artifacts)
+    return keys
+
+
+def _normalize_observation_for_mirror(row: dict[str, object]) -> dict[str, object]:
+    payload = row.get("payload")
+    if isinstance(payload, dict) and (
+        not row.get("file_path") or not row.get("conclusion")
+    ):
+        merged = dict(payload)
+        for key in (
+            "observation_id",
+            "file_path",
+            "function_name",
+            "lines",
+            "kind",
+            "conclusion",
+            "evidence",
+            "source_work_item",
+        ):
+            val = row.get(key)
+            if val is not None and val != "" and val != []:
+                merged[key] = val
+        return merged
+    return dict(row)
+
+
+def _render_run_observations(
+    config: AuditConfig, blackboard: RunBlackboard
+) -> None:
+    observations: list[dict[str, object]] = []
+    store = getattr(config, "planner_store", None)
+    run_id = getattr(config, "audit_run_id", None)
+    if store is not None and run_id and hasattr(store, "list_observations"):
+        try:
+            rows = store.list_observations(int(run_id))
+            observations = [
+                _normalize_observation_for_mirror(row)
+                for row in rows
+                if isinstance(row, dict)
+            ]
+        except Exception as exc:  # pragma: no cover - best effort mirror
+            logger.warning("Could not load observations from store: %s", exc)
+    if not observations:
+        observations = [
+            dict(obs) for obs in blackboard.view().observations if isinstance(obs, dict)
+        ]
+    if not observations:
+        return
+    try:
+        render_observations_mirror(observations, Path(config.output_dir))
+    except Exception as exc:  # pragma: no cover - best effort mirror
+        logger.warning("Could not render observations mirror: %s", exc)
+
+
+def _propose_disclosure_outbox_actions(
+    context: RunContext, blackboard: RunBlackboard
+) -> list[OutboxAction]:
+    """Propose pending HITL outbox actions for Stage 6 disclosures (never send)."""
+    store = getattr(context.config, "planner_store", None)
+    run_id = getattr(context.config, "audit_run_id", None)
+    if (
+        store is None
+        or not run_id
+        or not hasattr(store, "enqueue_outbox_action")
+    ):
+        return []
+
+    paths: list[str] = []
+    seen: set[str] = set()
+    for raw in blackboard.view().artifacts_for_stage(6):
+        path_str = str(raw)
+        if path_str and path_str not in seen:
+            seen.add(path_str)
+            paths.append(path_str)
+    if not paths:
+        fallback = getattr(context, "stage6_disclosures", None) or getattr(
+            context, "disclosure_reports", None
+        )
+        if fallback:
+            for raw in fallback:
+                path_str = str(raw)
+                if path_str and path_str not in seen:
+                    seen.add(path_str)
+                    paths.append(path_str)
+    if not paths:
+        return []
+
+    gate = OutboxGate(store, int(run_id))
+    proposed: list[OutboxAction] = []
+    for path_str in paths:
+        try:
+            action = gate.propose(
+                action_id=f"disclose:{Path(path_str).stem}",
+                action_kind="disclosure_send",
+                target=path_str,
+                payload={"disclosure_path": path_str},
+                work_item_id="stage6",
+            )
+            proposed.append(action)
+        except Exception as exc:  # pragma: no cover - best effort outbox
+            logger.warning(
+                "Could not propose disclosure outbox action for %s: %s",
+                path_str,
+                exc,
+            )
+    return proposed
+
+
+async def _run_fine_pipeline(
+    context: RunContext, *, dynamic: bool = False
+) -> None:
+    budget = Budget.from_config(context.config)
+    model_pool = ModelPool.from_config(context.config)
+    usage_ledger = UsageLedger()
+    fine_stages = resolve_fine_stages()
+    run_id = int(getattr(context.config, "audit_run_id", 0) or 0)
+    planner: FineGrainedPlanner
+    if dynamic:
+        planner = DynamicPlanner(
+            run_id=run_id,
+            fine_stages=fine_stages,
+            budget=budget,
+            full_analysis=context.config.full_analysis,
+            target_au_count=getattr(context.config, "target_au_count", None),
+        )
+    else:
+        planner = FineGrainedPlanner(
+            run_id=run_id,
+            fine_stages=fine_stages,
+            budget=budget,
+            full_analysis=context.config.full_analysis,
+        )
+    journal = PlannerJournal(
+        getattr(context.config, "planner_store", None),
+        getattr(context.config, "audit_run_id", None),
+    )
+    blackboard = RunBlackboard(context, journal=journal)
+    _seed_fine_checkpoints(blackboard, context.config, fine_stages)
+    coordinator = StageLifecycleCoordinator(context)
+    workers = build_fine_workers(context, coordinator, blackboard, fine_stages)
+    scheduler = Scheduler(
+        planner=planner,
+        workers=workers,
+        blackboard=blackboard,
+        policy=DispatchPolicy(budget),
+        budget=budget,
+        continue_on_item_error=True,
+        model_pool=model_pool,
+        usage_ledger=usage_ledger,
+    )
+    try:
+        await scheduler.run()
+    except BaseException as exc:
+        await coordinator.fail_all(exc)
+        raise
+    else:
+        await coordinator.close_all()
+    _propose_disclosure_outbox_actions(context, blackboard)
+    _render_run_observations(context.config, blackboard)

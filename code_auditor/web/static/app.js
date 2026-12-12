@@ -3086,6 +3086,8 @@ async function loadRunDetail(runId) {
 async function reloadRunDetail(runId) {
   stopAuditProcessTree();
   $("trajectory-visualizer-panel").hidden = true;
+  const plannerPanel = $("planner-panel");
+  if (plannerPanel) plannerPanel.hidden = true;
   const resumeButton = $("btn-run-resume");
   resumeButton.hidden = true;
   resumeButton.dataset.resumeRun = "";
@@ -3357,6 +3359,289 @@ async function reloadRunDetail(runId) {
     });
   });
   wireTerminalButtons($("view-run-detail"));
+  void loadPlannerPanel(run.id);
+}
+
+let plannerLoadSeq = 0;
+
+function setPlannerStatusMessage(message, isError = false) {
+  const el = $("planner-status-message");
+  if (!el) return;
+  el.textContent = message || "";
+  el.classList.toggle("error", Boolean(isError && message));
+  el.classList.toggle("dim", !isError);
+}
+
+function plannerStatusBadgeClass(status) {
+  const normalized = String(status || "").toLowerCase();
+  if (normalized === "done" || normalized === "completed" || normalized === "approved" || normalized === "executed") {
+    return "badge-done";
+  }
+  if (normalized === "running" || normalized === "in_progress" || normalized === "pending") {
+    return "badge-running";
+  }
+  if (normalized === "failed" || normalized === "rejected" || normalized === "error") {
+    return "badge-failed";
+  }
+  return "badge-idle";
+}
+
+function renderPlannerPanel(runId, data) {
+  const panel = $("planner-panel");
+  if (!panel) return;
+
+  const workItems = Array.isArray(data.work_items) ? data.work_items : [];
+  const workEdges = Array.isArray(data.work_edges) ? data.work_edges : [];
+  const decisions = Array.isArray(data.decisions) ? data.decisions : [];
+  const observations = Array.isArray(data.observations) ? data.observations : [];
+  const metricsByModel =
+    data.metrics_by_model && typeof data.metrics_by_model === "object"
+      ? data.metrics_by_model
+      : {};
+  const modelEntries = Object.entries(metricsByModel);
+  const outboxActions = Array.isArray(data.outbox_actions) ? data.outbox_actions : [];
+  const pendingOutbox = outboxActions.filter((a) => a.status === "pending").length;
+
+  const hasAnyData =
+    workItems.length > 0 ||
+    workEdges.length > 0 ||
+    decisions.length > 0 ||
+    observations.length > 0 ||
+    modelEntries.length > 0 ||
+    outboxActions.length > 0;
+  panel.hidden = !hasAnyData;
+  if (!hasAnyData) return;
+
+  const summaryItems = [
+    { label: "Work items", value: workItems.length, highlight: false },
+    { label: "Edges", value: workEdges.length, highlight: false },
+    { label: "Decisions", value: decisions.length, highlight: false },
+    { label: "Observations", value: observations.length, highlight: false },
+    { label: "Pending outbox", value: pendingOutbox, highlight: pendingOutbox > 0 },
+  ];
+  const summaryEl = $("planner-summary");
+  if (summaryEl) {
+    summaryEl.innerHTML = summaryItems
+      .map(
+        (item) =>
+          `<span class="planner-stat${item.highlight ? " planner-stat-warn" : ""}">` +
+          `${escapeHtml(item.label)}: <strong>${escapeHtml(String(item.value))}</strong></span>`
+      )
+      .join("");
+  }
+
+  const wiBody = document.querySelector("#planner-work-items-table tbody");
+  if (wiBody) {
+    if (workItems.length === 0) {
+      wiBody.innerHTML = `<tr><td colspan="6" class="dim">No work items recorded.</td></tr>`;
+    } else {
+      wiBody.innerHTML = workItems
+        .map((item) => {
+          const subject = item.subject_id
+            ? item.subject_type
+              ? `${item.subject_type}:${item.subject_id}`
+              : item.subject_id
+            : "—";
+          const attempts = `${item.attempts ?? 0}/${item.max_attempts ?? 0}`;
+          const badgeClass = plannerStatusBadgeClass(item.status);
+          return (
+            `<tr>` +
+            `<td><code>${escapeHtml(item.work_item_id)}</code></td>` +
+            `<td>${escapeHtml(item.stage)}</td>` +
+            `<td>${escapeHtml(item.kind || "—")}</td>` +
+            `<td><code>${escapeHtml(subject)}</code></td>` +
+            `<td><span class="badge ${escapeHtml(badgeClass)}">${escapeHtml(item.status || "—")}</span></td>` +
+            `<td>${escapeHtml(attempts)}</td>` +
+            `</tr>`
+          );
+        })
+        .join("");
+    }
+  }
+
+  const edgesList = $("planner-work-edges");
+  if (edgesList) {
+    if (workEdges.length === 0) {
+      edgesList.innerHTML = `<li class="dim">No work-graph edges recorded.</li>`;
+    } else {
+      edgesList.innerHTML = workEdges
+        .map(
+          (edge) =>
+            `<li><code>${escapeHtml(edge.src_id)}</code> &rarr; <code>${escapeHtml(edge.dst_id)}</code> ` +
+            `<span class="dim">(${escapeHtml(edge.relation)})</span></li>`
+        )
+        .join("");
+    }
+  }
+
+  const decBody = document.querySelector("#planner-decisions-table tbody");
+  if (decBody) {
+    if (decisions.length === 0) {
+      decBody.innerHTML = `<tr><td colspan="5" class="dim">No planner decisions recorded.</td></tr>`;
+    } else {
+      decBody.innerHTML = decisions
+        .map((dec) => {
+          const emitted = Array.isArray(dec.intent_ids) ? dec.intent_ids.length : 0;
+          const suppressed = Array.isArray(dec.suppressed) ? dec.suppressed.length : 0;
+          return (
+            `<tr>` +
+            `<td><code>${escapeHtml(dec.decision_id)}</code></td>` +
+            `<td>${escapeHtml(dec.rule || "—")}</td>` +
+            `<td>${escapeHtml(dec.reason || "—")}</td>` +
+            `<td>${escapeHtml(String(emitted))}</td>` +
+            `<td>${escapeHtml(String(suppressed))}</td>` +
+            `</tr>`
+          );
+        })
+        .join("");
+    }
+  }
+
+  const modelBody = document.querySelector("#planner-models-table tbody");
+  if (modelBody) {
+    if (modelEntries.length === 0) {
+      modelBody.innerHTML = `<tr><td colspan="5" class="dim">No per-model intent metrics recorded.</td></tr>`;
+    } else {
+      modelBody.innerHTML = modelEntries
+        .map(([model, stats]) => {
+          const intents = Number(stats?.intents ?? 0);
+          const latencyMs = Number(stats?.total_latency_ms ?? 0);
+          const inTok = Number(stats?.input_tokens ?? 0);
+          const outTok = Number(stats?.output_tokens ?? 0);
+          const costUsd = Number(stats?.cost_usd ?? 0);
+          return (
+            `<tr>` +
+            `<td><code>${escapeHtml(model || "(unknown)")}</code></td>` +
+            `<td>${escapeHtml(String(intents))}</td>` +
+            `<td>${escapeHtml(latencyMs.toFixed(1))}</td>` +
+            `<td>${escapeHtml(`${inTok.toLocaleString()} / ${outTok.toLocaleString()}`)}</td>` +
+            `<td>${escapeHtml(`$${costUsd.toFixed(4)}`)}</td>` +
+            `</tr>`
+          );
+        })
+        .join("");
+    }
+  }
+
+  const outboxBody = document.querySelector("#planner-outbox-table tbody");
+  if (outboxBody) {
+    if (outboxActions.length === 0) {
+      outboxBody.innerHTML = `<tr><td colspan="6" class="dim">No HITL outbox actions queued.</td></tr>`;
+    } else {
+      outboxBody.innerHTML = outboxActions
+        .map((action) => {
+          const badgeClass = plannerStatusBadgeClass(action.status);
+          const isPending = action.status === "pending";
+          const actionCell = isPending
+            ? `<div class="planner-outbox-actions">` +
+              `<button type="button" class="btn btn-compact btn-outbox-approve" ` +
+              `data-outbox-action="${escapeHtml(action.action_id)}" data-outbox-decision="approved">Approve</button>` +
+              `<button type="button" class="btn btn-compact btn-outbox-reject" ` +
+              `data-outbox-action="${escapeHtml(action.action_id)}" data-outbox-decision="rejected">Reject</button>` +
+              `</div>`
+            : `<span class="dim">${escapeHtml(action.decision_note || action.error || "—")}</span>`;
+          return (
+            `<tr>` +
+            `<td><code>${escapeHtml(action.action_id)}</code></td>` +
+            `<td>${escapeHtml(action.action_kind || "—")}</td>` +
+            `<td><code>${escapeHtml(action.target || "—")}</code></td>` +
+            `<td><span class="badge ${escapeHtml(badgeClass)}">${escapeHtml(action.status || "—")}</span></td>` +
+            `<td>${escapeHtml(action.reviewer || "—")}</td>` +
+            `<td>${actionCell}</td>` +
+            `</tr>`
+          );
+        })
+        .join("");
+
+      outboxBody.querySelectorAll("button[data-outbox-action]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          void submitOutboxDecision(
+            runId,
+            btn.dataset.outboxAction,
+            btn.dataset.outboxDecision,
+            btn.closest("tr")
+          );
+        });
+      });
+    }
+  }
+}
+
+async function submitOutboxDecision(runId, actionId, decision, rowEl) {
+  const reviewerInput = $("planner-outbox-reviewer");
+  const noteInput = $("planner-outbox-note");
+  const reviewer = (reviewerInput ? reviewerInput.value : "").trim();
+  const note = (noteInput ? noteInput.value : "").trim();
+  if (!reviewer) {
+    setPlannerStatusMessage("Enter a reviewer name before deciding an outbox action.", true);
+    if (reviewerInput) reviewerInput.focus();
+    return;
+  }
+  const rowButtons = rowEl ? Array.from(rowEl.querySelectorAll("button[data-outbox-action]")) : [];
+  rowButtons.forEach((b) => {
+    b.disabled = true;
+  });
+  setPlannerStatusMessage(`Submitting ${decision} for ${actionId}…`);
+  try {
+    const res = await fetch(
+      `/api/runs/${encodeURIComponent(runId)}/outbox/${encodeURIComponent(actionId)}/decide`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision, reviewer, note }),
+      }
+    );
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(payload.detail || `HTTP ${res.status}`);
+    }
+    if (noteInput) noteInput.value = "";
+    await loadPlannerPanel(runId);
+    setPlannerStatusMessage(`Outbox action ${actionId} marked ${decision}.`);
+  } catch (error) {
+    setPlannerStatusMessage(
+      `Could not update outbox action ${actionId}: ${error.message || error}`,
+      true
+    );
+    rowButtons.forEach((b) => {
+      b.disabled = false;
+    });
+  }
+}
+
+async function loadPlannerPanel(runId) {
+  if (runId === null || runId === undefined || runId === "") return;
+  const seq = ++plannerLoadSeq;
+  try {
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/planner`);
+    if (seq !== plannerLoadSeq || String(detailRunId) !== String(runId)) return;
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    if (seq !== plannerLoadSeq || String(detailRunId) !== String(runId)) return;
+    setPlannerStatusMessage("");
+    renderPlannerPanel(runId, data);
+  } catch (error) {
+    if (seq !== plannerLoadSeq || String(detailRunId) !== String(runId)) return;
+    const panel = $("planner-panel");
+    if (panel && !panel.hidden) {
+      setPlannerStatusMessage(
+        `Failed to load planner state: ${error.message || error}`,
+        true
+      );
+    }
+  }
+}
+
+const plannerRefreshBtn = $("btn-planner-refresh");
+if (plannerRefreshBtn) {
+  plannerRefreshBtn.addEventListener("click", () => {
+    if (detailRunId !== null && detailRunId !== undefined) {
+      void loadPlannerPanel(detailRunId);
+    }
+  });
 }
 
 function escapeHtml(text) {

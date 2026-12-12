@@ -508,6 +508,84 @@
           <tbody></tbody>
         </table>
       </section>
+      <section class="panel" id="planner-panel" hidden>
+        <header class="planner-header">
+          <div>
+            <h2>Planner</h2>
+            <p class="hint">Work graph, planner decisions, model attribution, and HITL outbox</p>
+          </div>
+          <div class="planner-header-actions">
+            <div class="planner-summary" id="planner-summary"></div>
+            <button type="button" id="btn-planner-refresh" class="btn btn-compact">Refresh</button>
+          </div>
+        </header>
+        <p id="planner-status-message" class="planner-status-message dim" role="status"></p>
+        <div class="planner-sections">
+          <div class="planner-subsection">
+            <h3>Work Graph</h3>
+            <div class="planner-table-shell">
+              <table id="planner-work-items-table">
+                <thead>
+                  <tr><th>Work Item</th><th>Stage</th><th>Kind</th><th>Subject</th><th>Status</th><th>Attempts</th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="planner-edges-block">
+              <h4>Edges</h4>
+              <ul id="planner-work-edges" class="planner-edges-list"></ul>
+            </div>
+          </div>
+
+          <div class="planner-subsection">
+            <h3>Planner Decisions</h3>
+            <div class="planner-table-shell">
+              <table id="planner-decisions-table">
+                <thead>
+                  <tr><th>Decision</th><th>Rule</th><th>Reason</th><th>Emitted</th><th>Suppressed</th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="planner-subsection">
+            <h3>Model Attribution</h3>
+            <div class="planner-table-shell">
+              <table id="planner-models-table">
+                <thead>
+                  <tr><th>Model</th><th>Intents</th><th>Latency (ms)</th><th>Tokens (in / out)</th><th>Cost (USD)</th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="planner-subsection">
+            <div class="planner-outbox-header">
+              <h3>HITL Outbox</h3>
+              <div class="planner-outbox-controls">
+                <label class="planner-outbox-field">
+                  <span>Reviewer</span>
+                  <input id="planner-outbox-reviewer" type="text" maxlength="120" value="operator" autocomplete="off" />
+                </label>
+                <label class="planner-outbox-field planner-outbox-note-field">
+                  <span>Note</span>
+                  <input id="planner-outbox-note" type="text" maxlength="1000" placeholder="Optional decision note" autocomplete="off" />
+                </label>
+              </div>
+            </div>
+            <div class="planner-table-shell">
+              <table id="planner-outbox-table">
+                <thead>
+                  <tr><th>Action ID</th><th>Kind</th><th>Target</th><th>Status</th><th>Reviewer</th><th>Actions</th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
       <section class="panel" id="history-viewer-panel" hidden>
         <h2 id="history-viewer-title">File</h2>
         <pre id="history-viewer-content"></pre>

@@ -3627,6 +3627,181 @@ dialog {
   }
 }
 
+/* ── Planner panel ──────────────────────────────────────────────────────── */
+.planner-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.planner-header h2 {
+  margin: 0;
+}
+
+.planner-header .hint {
+  margin: 0.15rem 0 0;
+}
+
+.planner-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.planner-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.planner-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--inset);
+  color: var(--dim);
+  font-size: 0.78rem;
+}
+
+.planner-stat strong {
+  color: var(--fg);
+  font-family: var(--mono);
+}
+
+.planner-stat-warn {
+  border-color: rgba(210, 153, 34, 0.55);
+  color: var(--warn);
+}
+
+.planner-stat-warn strong {
+  color: var(--warn);
+}
+
+.planner-status-message {
+  margin: 0 0 0.75rem;
+  min-height: 1.2em;
+  font-size: 0.85rem;
+}
+
+.planner-status-message:empty {
+  display: none;
+}
+
+.planner-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+}
+
+.planner-subsection h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.95rem;
+}
+
+.planner-table-shell {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.planner-edges-block {
+  margin-top: 0.65rem;
+}
+
+.planner-edges-block h4 {
+  margin: 0 0 0.35rem;
+  color: var(--dim);
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.planner-edges-list {
+  margin: 0;
+  padding: 0.55rem 0.75rem;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--inset);
+  font-size: 0.82rem;
+}
+
+.planner-outbox-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  margin-bottom: 0.5rem;
+}
+
+.planner-outbox-header h3 {
+  margin: 0;
+}
+
+.planner-outbox-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
+
+.planner-outbox-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.75rem;
+  color: var(--dim);
+}
+
+.planner-outbox-field input {
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--inset);
+  color: var(--fg);
+  font-size: 0.82rem;
+  min-width: 140px;
+}
+
+.planner-outbox-note-field input {
+  min-width: 220px;
+}
+
+.planner-outbox-actions {
+  display: inline-flex;
+  gap: 0.4rem;
+}
+
+.btn-outbox-approve {
+  border-color: rgba(63, 185, 80, 0.5);
+  color: var(--ok);
+}
+
+.btn-outbox-approve:hover:not(:disabled) {
+  border-color: var(--ok);
+  background: rgba(63, 185, 80, 0.14);
+}
+
+.btn-outbox-reject {
+  border-color: rgba(248, 81, 73, 0.5);
+  color: var(--err);
+}
+
+.btn-outbox-reject:hover:not(:disabled) {
+  border-color: var(--err);
+  background: rgba(248, 81, 73, 0.14);
+}
+
 /* ── Reduced motion ──────────────────────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
   *,

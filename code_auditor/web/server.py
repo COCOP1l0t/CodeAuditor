@@ -182,6 +182,12 @@ class AgentSettingsRequest(StrictRequest):
     sandbox_runtime: SandboxRuntime | None = None
 
 
+class OutboxDecisionRequest(StrictRequest):
+    decision: Literal["approved", "rejected"]
+    reviewer: str = Field(min_length=1, max_length=120, pattern=r".*\S.*")
+    note: str = Field(default="", max_length=1000)
+
+
 def _sse(event: dict) -> str:
     payload = {key: value for key, value in event.items() if key != "_eid"}
     event_id = event.get("_eid")
@@ -786,6 +792,7 @@ def create_app(
                 "/api/sandbox/capability",
             }
             or re.fullmatch(r"/api/audit/\d+/processes", request.url.path)
+            or re.fullmatch(r"/api/runs/\d+/(planner|outbox)", request.url.path)
             or (
                 request.url.path.startswith("/api/")
                 and request.url.path.endswith("/sandbox-executions")
@@ -1575,6 +1582,57 @@ def create_app(
     @app.get("/api/history/{run_id}")
     def history_run(run_id: int) -> dict:
         return _get_history_run(run_id)
+
+    @app.get("/api/runs/{run_id}/planner")
+    def run_planner_state(run_id: int) -> dict:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+        return {
+            "run_id": run_id,
+            "work_items": store.list_work_items(run_id),
+            "work_edges": store.list_work_edges(run_id),
+            "decisions": store.list_planner_decisions(run_id),
+            "observations": store.list_observations(run_id),
+            "intent_metrics": store.list_intent_metrics(run_id),
+            "metrics_by_model": store.summarize_intent_metrics_by_model(run_id),
+            "outbox_actions": store.list_outbox_actions(run_id),
+        }
+
+    @app.get("/api/runs/{run_id}/outbox")
+    def run_outbox_actions(
+        run_id: int,
+        status: str | None = Query(default=None),
+    ) -> dict:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+        return {
+            "run_id": run_id,
+            "actions": store.list_outbox_actions(run_id, status=status),
+        }
+
+    @app.post("/api/runs/{run_id}/outbox/{action_id}/decide")
+    def decide_run_outbox_action(
+        run_id: int,
+        action_id: str,
+        req: OutboxDecisionRequest,
+    ) -> dict:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+        if store.get_outbox_action(run_id, action_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"Outbox action not found: {action_id}"
+            )
+        try:
+            updated = store.decide_outbox_action(
+                run_id,
+                action_id,
+                decision=req.decision,
+                reviewer=req.reviewer.strip(),
+                note=req.note.strip(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"run_id": run_id, "action": updated}
 
     @app.get("/api/history/{run_id}/sandbox-executions")
     def history_sandbox_executions(

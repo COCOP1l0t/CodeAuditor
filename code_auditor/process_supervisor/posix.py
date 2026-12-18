@@ -25,7 +25,7 @@ class ProcessJob:
     def close(self) -> None:
         self.pid = None
 
-    def __enter__(self) -> "ProcessJob":
+    def __enter__(self) -> ProcessJob:
         return self
 
     def __exit__(self, *exc_info: object) -> None:

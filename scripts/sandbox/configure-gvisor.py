@@ -10,7 +10,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from uuid import uuid4
 
@@ -77,7 +77,7 @@ def apply_config(config: Path, runsc: Path, replace: bool, dockerd: str) -> Path
                 raise ValueError("daemon.json changed during validation; rerun the merge")
             backup = None
             if config.exists():
-                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
                 backup = config.with_name(f"{config.name}.code-auditor-{stamp}-{uuid4().hex[:8]}.bak")
                 backup_fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(backup_fd, "wb") as stream:

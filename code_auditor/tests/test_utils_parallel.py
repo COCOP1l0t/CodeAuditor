@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import logging
 import asyncio
+import contextlib
+import logging
 from types import SimpleNamespace
 
 from code_auditor.utils import collect_parallel_results, run_parallel_limited
@@ -102,10 +103,8 @@ def test_run_parallel_limited_does_not_report_cancelled_tasks() -> None:
         )
         await started.wait()
         task.cancel()
-        try:
+        with contextlib.suppress(asyncio.CancelledError):
             await task
-        except asyncio.CancelledError:
-            pass
 
     asyncio.run(scenario())
 

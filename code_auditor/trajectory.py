@@ -50,6 +50,7 @@ full text is written next to the trajectory under ``blobs/``.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -57,9 +58,10 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from .logger import get_logger
@@ -179,7 +181,7 @@ def _is_number(value: Any) -> bool:
 
 
 def _iso_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace(
         "+00:00", "Z"
     )
 
@@ -270,10 +272,8 @@ def _atomic_write(path: Path, payload: str) -> None:
             os.fsync(handle.fileno())
         os.replace(temporary, path)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             temporary.unlink()
-        except OSError:
-            pass
         raise
 
 
@@ -412,7 +412,7 @@ class TrajectoryRecorder:
         max_total_inline_bytes: int = DEFAULT_MAX_TOTAL_INLINE_BYTES,
         redact: bool = True,
         blob_dir: Path | None = None,
-    ) -> "TrajectoryRecorder | None":
+    ) -> TrajectoryRecorder | None:
         """Load a previously written document so a retry can append to it.
 
         Returns ``None`` when the file is missing or is not a trajectory this
@@ -1552,18 +1552,17 @@ def validate_trajectory(document: Any) -> list[str]:
                     problems.append(f"{prefix}.timestamp is not ISO 8601")
 
         if source != "agent":
-            for field_name in _AGENT_ONLY_FIELDS:
-                if step.get(field_name) is not None:
-                    problems.append(
-                        f"{prefix}.{field_name} is only valid on source='agent' steps"
-                    )
+            problems.extend(
+                f"{prefix}.{field_name} is only valid on source='agent' steps"
+                for field_name in _AGENT_ONLY_FIELDS
+                if step.get(field_name) is not None
+            )
 
         reasoning_effort = step.get("reasoning_effort")
-        if reasoning_effort is not None and not isinstance(
-            reasoning_effort, (str, int, float)
+        if reasoning_effort is not None and (
+            isinstance(reasoning_effort, bool)
+            or not isinstance(reasoning_effort, (str, int, float))
         ):
-            problems.append(f"{prefix}.reasoning_effort must be a string or number")
-        elif isinstance(reasoning_effort, bool):
             problems.append(f"{prefix}.reasoning_effort must be a string or number")
         if step.get("is_copied_context") is not None and not isinstance(
             step.get("is_copied_context"), bool

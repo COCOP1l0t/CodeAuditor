@@ -1,17 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import os
 import re
+from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any, Callable, Coroutine, TypeVar
+from typing import Any
 
 from .config import ValidationIssue
-
-T = TypeVar("T")
-R = TypeVar("R")
 
 
 def extract_json_object(text: str) -> str | None:
@@ -72,7 +71,7 @@ def render_json_report(report: dict[str, Any]) -> str:
     return json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
 
 
-async def run_parallel_limited(
+async def run_parallel_limited[T, R](
     items: list[T],
     concurrency: int,
     worker: Callable[[T, int], Coroutine[Any, Any, R]],
@@ -121,7 +120,7 @@ async def run_parallel_limited(
     return results
 
 
-def collect_parallel_results(
+def collect_parallel_results[T, R](
     results: list[tuple[str, R | None, Exception | None]],
     items: list[T],
     *,
@@ -292,11 +291,9 @@ def record_agent_usage(
         stats["cost_usd"] = stats.get("cost_usd", 0.0) + number
     notify = getattr(config, "usage_stats_changed", None)
     if callable(notify):
-        try:
+        # Usage persistence is observational and must never fail an agent.
+        with contextlib.suppress(Exception):
             notify()
-        except Exception:
-            # Usage persistence is observational and must never fail an agent.
-            pass
 
 
 def summarize_task_errors(task_errors: list[str], max_chars: int = 1000) -> str:

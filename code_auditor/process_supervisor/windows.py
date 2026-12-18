@@ -57,7 +57,7 @@ class ProcessJob:
         with contextlib.suppress(Exception):
             self._handle.Close()
 
-    def __enter__(self) -> "ProcessJob":
+    def __enter__(self) -> ProcessJob:
         return self
 
     def __exit__(self, *exc_info: object) -> None:

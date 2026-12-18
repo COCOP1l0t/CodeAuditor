@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import os
+import sys
 
-if os.name == "nt":
+if sys.platform == "win32":
     from .windows import ProcessJob
 else:
     from .posix import ProcessJob

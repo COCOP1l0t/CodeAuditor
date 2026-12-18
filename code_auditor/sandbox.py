@@ -16,7 +16,8 @@ import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any
+from collections.abc import AsyncIterator, Callable
 from uuid import uuid4
 
 from .config import AuditConfig, AgentBackend, SandboxRuntime, SANDBOX_RUNTIMES
@@ -139,10 +140,11 @@ def _locate_claude_cli() -> Path:
 
 def _locate_codex_vendor() -> Path:
     override = os.environ.get("CODE_AUDITOR_CODEX_VENDOR")
+    candidates: list[Path]
     if override:
         candidates = [Path(override).expanduser()]
     else:
-        candidates: list[Path] = []
+        candidates = []
         codex_bin = os.environ.get("CODE_AUDITOR_CODEX_BIN") or shutil.which("codex")
         if codex_bin:
             resolved_bin = Path(codex_bin).expanduser().resolve()
@@ -234,10 +236,12 @@ async def _run_async_checked(
 
     try:
         output, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
+    except TimeoutError as exc:
         _kill_group()
         await process.wait()
-        raise DockerSandboxError(f"sandbox setup timed out: {' '.join(command)}")
+        raise DockerSandboxError(
+            f"sandbox setup timed out: {' '.join(command)}"
+        ) from exc
     except asyncio.CancelledError:
         _kill_group()
         await process.wait()
@@ -555,7 +559,7 @@ class DockerScratch:
                 0o700,
             )
 
-    def ensure_backend(self, backend: str) -> None:
+    def ensure_backend(self, backend: AgentBackend) -> None:
         """Prepare this scratch's wrapper metadata for a hot-switched backend."""
         if backend == self.backend:
             return
@@ -797,9 +801,10 @@ def _load_docker_spec(path: str) -> dict[str, Any]:
         raise DockerSandboxError(f"cannot load Docker sandbox spec: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema_version") not in {1, 2}:
         raise DockerSandboxError("unsupported Docker sandbox spec")
-    if data["schema_version"] == 2:
-        if not data.get("runtime") or not data.get("image_id") or not data.get("execution_dir"):
-            raise DockerSandboxError("sandbox runtime and image must be resolved before launch")
+    if data["schema_version"] == 2 and (
+        not data.get("runtime") or not data.get("image_id") or not data.get("execution_dir")
+    ):
+        raise DockerSandboxError("sandbox runtime and image must be resolved before launch")
     return data
 
 

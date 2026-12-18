@@ -158,7 +158,9 @@ class CheckpointManager:
         return None
 
     def _needs_marker(self, task_key: str) -> bool:
-        return task_key == "stage2" or task_key.startswith("stage3:") or task_key.startswith("stage4:") or task_key.startswith("stage5:") or task_key.startswith("stage6:")
+        return task_key == "stage2" or task_key.startswith(
+            ("stage3:", "stage4:", "stage5:", "stage6:")
+        )
 
     def _marker_path(self, task_key: str) -> str | None:
         """Return the marker file path, or ``None`` for an untrackable key.

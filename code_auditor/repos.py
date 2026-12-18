@@ -120,7 +120,7 @@ def _validate_remote_host(host: str) -> None:
         address = ipaddress.ip_address(lowered)
     except ValueError:
         if _HOSTNAME_RE.fullmatch(lowered) is None:
-            raise RepoError(f"Invalid repository host: {host!r}")
+            raise RepoError(f"Invalid repository host: {host!r}") from None
     else:
         if not address.is_global:
             raise RepoError("Private, loopback, and reserved repository IPs are not allowed.")
@@ -218,23 +218,49 @@ async def ensure_repo(url: str, repos_dir: str = DEFAULT_REPOS_DIR) -> str:
         return await _ensure_repo_locked(url, dest)
 
 
-async def _ensure_repo_locked(url: str, dest: str) -> str:
+def _prepare_clone_destination(url: str, dest: str) -> bool:
+    """Return True if ``dest`` is already a git checkout, else prepare for clone."""
     if os.path.isdir(os.path.join(dest, ".git")):
         logger.info("Using existing repository checkout: %s", dest)
-        return dest
+        return True
     if os.path.exists(dest):
         raise RepoError(f"Path exists but is not a git repository: {dest}")
-
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     logger.info("Cloning %s into %s ...", url, dest)
-    for attempt, depth in enumerate(_clone_attempt_depths()):
-        if attempt:
-            shutil.rmtree(dest, ignore_errors=True)
-            logger.warning(
-                "Retrying clone of %s with shallow depth=%d after timeout.",
-                url,
-                depth,
-            )
+    return False
+
+
+def _prepare_clone_attempt(url: str, dest: str, attempt: int, depth: int) -> None:
+    if attempt:
+        shutil.rmtree(dest, ignore_errors=True)
+        logger.warning(
+            "Retrying clone of %s with shallow depth=%d after timeout.",
+            url,
+            depth,
+        )
+
+
+def _finalize_clone_attempt(
+    url: str, dest: str, depth: int, returncode: int, output: str
+) -> str:
+    if returncode != 0:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise RepoError(f"git clone failed for {url}: {output[-500:]}")
+    logger.info(
+        "Clone complete: %s%s",
+        dest,
+        f" (shallow depth={depth})" if depth else "",
+    )
+    return dest
+
+
+async def _ensure_repo_locked(url: str, dest: str) -> str:
+    if _prepare_clone_destination(url, dest):
+        return dest
+
+    depths = _clone_attempt_depths()
+    for attempt, depth in enumerate(depths):
+        _prepare_clone_attempt(url, dest, attempt, depth)
         process_job = ProcessJob()
         proc = await asyncio.create_subprocess_exec(
             *_clone_command(url, dest, depth),
@@ -243,7 +269,9 @@ async def _ensure_repo_locked(url: str, dest: str) -> str:
             env=_clone_env(),
             start_new_session=os.name != "nt",
             creationflags=(
-                subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if os.name == "nt"
+                else 0
             ),
         )
         process_job.assign_pid(proc.pid)
@@ -263,43 +291,30 @@ async def _ensure_repo_locked(url: str, dest: str) -> str:
         finally:
             process_job.close()
         if timed_out:
-            if depth == 0 and len(_clone_attempt_depths()) > 1:
+            if depth == 0 and len(depths) > 1:
                 continue
             raise RepoError(
                 f"git clone timed out for {url} after {CLONE_TIMEOUT_SECONDS} seconds"
             )
-        if proc.returncode != 0:
-            tail = (out or b"").decode("utf-8", errors="replace")[-500:]
-            shutil.rmtree(dest, ignore_errors=True)
-            raise RepoError(f"git clone failed for {url}: {tail}")
-        logger.info(
-            "Clone complete: %s%s",
+        return _finalize_clone_attempt(
+            url,
             dest,
-            f" (shallow depth={depth})" if depth else "",
+            depth,
+            proc.returncode or 0,
+            (out or b"").decode("utf-8", errors="replace"),
         )
-        return dest
     raise AssertionError("clone attempts exhausted without a result")
 
 
 def ensure_repo_sync(url: str, repos_dir: str = DEFAULT_REPOS_DIR) -> str:
     """Synchronous variant of :func:`ensure_repo` for the CLI entry point."""
     dest = repo_local_path(url, repos_dir)
-    if os.path.isdir(os.path.join(dest, ".git")):
-        logger.info("Using existing repository checkout: %s", dest)
+    if _prepare_clone_destination(url, dest):
         return dest
-    if os.path.exists(dest):
-        raise RepoError(f"Path exists but is not a git repository: {dest}")
 
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    logger.info("Cloning %s into %s ...", url, dest)
-    for attempt, depth in enumerate(_clone_attempt_depths()):
-        if attempt:
-            shutil.rmtree(dest, ignore_errors=True)
-            logger.warning(
-                "Retrying clone of %s with shallow depth=%d after timeout.",
-                url,
-                depth,
-            )
+    depths = _clone_attempt_depths()
+    for attempt, depth in enumerate(depths):
+        _prepare_clone_attempt(url, dest, attempt, depth)
         try:
             result = subprocess.run(
                 _clone_command(url, dest, depth),
@@ -310,21 +325,14 @@ def ensure_repo_sync(url: str, repos_dir: str = DEFAULT_REPOS_DIR) -> str:
             )
         except subprocess.TimeoutExpired as exc:
             shutil.rmtree(dest, ignore_errors=True)
-            if depth == 0 and len(_clone_attempt_depths()) > 1:
+            if depth == 0 and len(depths) > 1:
                 continue
             raise RepoError(
                 f"git clone timed out for {url} after {CLONE_TIMEOUT_SECONDS} seconds"
             ) from exc
-        if result.returncode != 0:
-            tail = (result.stdout + result.stderr)[-500:]
-            shutil.rmtree(dest, ignore_errors=True)
-            raise RepoError(f"git clone failed for {url}: {tail}")
-        logger.info(
-            "Clone complete: %s%s",
-            dest,
-            f" (shallow depth={depth})" if depth else "",
+        return _finalize_clone_attempt(
+            url, dest, depth, result.returncode, result.stdout + result.stderr
         )
-        return dest
     raise AssertionError("clone attempts exhausted without a result")
 
 

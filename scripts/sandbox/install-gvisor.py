@@ -111,7 +111,7 @@ def main() -> int:
     mode.add_argument("--dry-run", action="store_true", help="preview only (default)")
     args = parser.parse_args()
     try:
-        if sys.version_info < (3, 12):
+        if sys.version_info < (3, 12):  # noqa: UP036 - standalone host script guard
             raise ValueError("use Python 3.12 or newer, such as the CodeAuditor Python environment")
         if platform.system() != "Linux":
             raise ValueError("this installer targets Linux hosts")

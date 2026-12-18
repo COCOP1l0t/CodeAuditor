@@ -111,13 +111,17 @@ def private_file_is_secure(path: str | os.PathLike[str]) -> bool:
             ace_type = ace[0][0]
             mask = ace[1]
             sid = ace[2]
-            if ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE:
-                if str(sid) not in allowed and mask & (
+            if (
+                ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE
+                and str(sid) not in allowed
+                and mask
+                & (
                     ntsecuritycon.FILE_GENERIC_READ
                     | ntsecuritycon.FILE_GENERIC_WRITE
                     | ntsecuritycon.FILE_ALL_ACCESS
-                ):
-                    return False
+                )
+            ):
+                return False
         return True
     except (OSError, ValueError, pywintypes.error):
         return False

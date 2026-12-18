@@ -984,7 +984,7 @@ def test_codex_backend_uses_current_openai_codex_sdk(monkeypatch: pytest.MonkeyP
                 captured["app_server_config"] = config
                 self._client = types.SimpleNamespace(_sync=types.SimpleNamespace(_proc=None))
 
-            async def __aenter__(self) -> "FakeAsyncCodex":
+            async def __aenter__(self) -> FakeAsyncCodex:
                 return self
 
             async def __aexit__(self, *_args: object) -> None:
@@ -1122,7 +1122,7 @@ def test_codex_backend_inherits_legacy_service_tier(monkeypatch: pytest.MonkeyPa
                 captured["app_server_config"] = config
                 self._client = types.SimpleNamespace(_sync=types.SimpleNamespace(_proc=None))
 
-            async def __aenter__(self) -> "FakeAsyncCodex":
+            async def __aenter__(self) -> FakeAsyncCodex:
                 return self
 
             async def __aexit__(self, *_args: object) -> None:
@@ -1279,12 +1279,13 @@ def test_claude_backend_streams_bounded_tool_activity_to_logs(
             subtype = "init"
 
         class ToolUseBlock:
-            id = "tool-1"
-            name = "Edit"
-            input = {
-                "file_path": "/tmp/project/src/a.c",
-                "new_string": "secret file contents must not be logged",
-            }
+            def __init__(self) -> None:
+                self.id = "tool-1"
+                self.name = "Edit"
+                self.input = {
+                    "file_path": "/tmp/project/src/a.c",
+                    "new_string": "secret file contents must not be logged",
+                }
 
         class ToolResultBlock:
             tool_use_id = "tool-1"
@@ -1364,18 +1365,20 @@ def test_claude_backend_records_result_usage_stats(
             text = "done"
 
         class AssistantMessage:
-            content = [TextBlock()]
+            def __init__(self) -> None:
+                self.content = [TextBlock()]
 
         class ResultMessage:
-            num_turns = 1
-            duration_ms = 100
-            is_error = False
-            usage = {
-                "input_tokens": 1200,
-                "output_tokens": 300,
-                "cache_read_input_tokens": 5000,
-            }
-            total_cost_usd = 0.042
+            def __init__(self) -> None:
+                self.num_turns = 1
+                self.duration_ms = 100
+                self.is_error = False
+                self.usage = {
+                    "input_tokens": 1200,
+                    "output_tokens": 300,
+                    "cache_read_input_tokens": 5000,
+                }
+                self.total_cost_usd = 0.042
 
         async def fake_query(*, prompt: str, options: FakeClaudeCodeOptions):  # type: ignore[no-untyped-def]
             yield AssistantMessage()
@@ -1424,7 +1427,8 @@ def test_claude_backend_rate_limits_thinking_token_events(
             text = "Analysis complete."
 
         class AssistantMessage:
-            content = [TextBlock()]
+            def __init__(self) -> None:
+                self.content = [TextBlock()]
 
         class ResultMessage:
             num_turns = 1

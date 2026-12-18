@@ -6,7 +6,7 @@ from code_auditor import prompts
 
 
 def test_prompt_templates_are_bundled_with_the_package() -> None:
-    assert prompts.PROMPTS_DIR == Path(prompts.__file__).resolve().parent / "prompts"
+    assert Path(prompts.__file__).resolve().parent / "prompts" == prompts.PROMPTS_DIR
     assert (prompts.PROMPTS_DIR / "stage1.md").is_file()
     assert (prompts.PROMPTS_DIR / "stage6.md").is_file()
 

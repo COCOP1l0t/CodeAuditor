@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
 from pathlib import Path
@@ -47,10 +48,8 @@ def write_private_bytes_atomic(
         os.replace(temporary, path)
         harden_private_file(path)
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(temporary)
-        except OSError:
-            pass
         raise
 
 
@@ -64,14 +63,14 @@ def require_regular_file(
         raise
     except OSError as exc:
         if getattr(exc, "winerror", None) in {2, 3} or (
-            getattr(exc, "args", ()) and exc.args[0] in {2, 3}
+            bool(exc.args) and exc.args[0] in {2, 3}
         ):
             raise FileNotFoundError(path) from exc
         raise SecureFSError(str(exc)) from exc
     except Exception as exc:
         # pywintypes.error is not consistently exposed as OSError across
         # pywin32 builds, but retains the Win32 error code as args[0].
-        if getattr(exc, "args", ()) and exc.args[0] in {2, 3}:
+        if bool(exc.args) and exc.args[0] in {2, 3}:
             raise FileNotFoundError(path) from exc
         if isinstance(exc, ValueError):
             raise SecureFSError(str(exc)) from exc

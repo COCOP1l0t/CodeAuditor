@@ -12,16 +12,15 @@ import subprocess
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Coroutine, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
+from collections.abc import Callable, Coroutine
 from uuid import uuid4
 
 from .agent_runtime import (
-    AGENT_PROCESS_KILL_TIMEOUT_SECONDS,
-    AGENT_PROCESS_MARKER_ENV,
-    AGENT_PROCESS_TERM_TIMEOUT_SECONDS,
+    AGENT_PROCESS_MARKER_ENV as AGENT_PROCESS_MARKER_ENV,
     _AGENT_PROCESS_REGISTRAR,
     _AgentRunControl,
-    _process_has_agent_marker,
+    _process_has_agent_marker as _process_has_agent_marker,
     _register_current_agent_process,
 )
 from .config import AuditConfig, ValidationIssue, resolve_agent_model
@@ -174,7 +173,7 @@ async def _check_agent_log_semantically(
             timeout=STATUS_CHECK_AGENT_TIMEOUT_SECONDS,
         )
         return _parse_agent_completion_decision(response)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.warning("Status-checking subagent timed out for %s.", log_file)
     except Exception as exc:
         logger.warning("Status-checking subagent failed for %s: %s", log_file, exc)
@@ -231,7 +230,7 @@ async def _await_agent_with_semantic_timeout(
                 await asyncio.wait_for(agent_task, timeout=30)
             except asyncio.CancelledError:
                 pass
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning("Agent task did not exit after semantic status-check kill: %s", log_file)
 
             return _read_agent_log(log_file)
@@ -352,6 +351,8 @@ def _load_claude_sdk():  # type: ignore[no-untyped-def]
 
 
 def _accepts_keyword(callable_object: object, name: str) -> bool:
+    if not callable(callable_object):
+        return False
     try:
         parameters = inspect.signature(callable_object).parameters.values()
     except (TypeError, ValueError):
@@ -513,11 +514,10 @@ def _open_agent_log(log_file: str | None) -> TextIO | None:
     if log_fh.tell() > 0:
         log_fh.write("\n--- new agent invocation ---\n\n")
         log_fh.flush()
+    elif os.name == "nt":
+        os.utime(log_file, None)
     else:
-            if os.name == "nt":
-                os.utime(log_file, None)
-            else:
-                os.utime(log_fh.fileno(), None)
+        os.utime(log_fh.fileno(), None)
     return log_fh
 
 
@@ -778,16 +778,16 @@ async def _run_claude_agent(
     if effort:
         extra_args["effort"] = effort
 
-    option_values: dict[str, Any] = dict(
-        allowed_tools=tools,
-        permission_mode="bypassPermissions",
-        max_turns=max_turns,
-        model=selected_model,
-        cwd=cwd,
-        add_dirs=add_dirs,
-        extra_args=extra_args,
-        env=run_control.subprocess_env(),
-    )
+    option_values: dict[str, Any] = {
+        "allowed_tools": tools,
+        "permission_mode": "bypassPermissions",
+        "max_turns": max_turns,
+        "model": selected_model,
+        "cwd": cwd,
+        "add_dirs": add_dirs,
+        "extra_args": extra_args,
+        "env": run_control.subprocess_env(),
+    }
     if sandbox is not None:
         sandbox.ensure_backend("claude")
         option_values["cli_path"] = sandbox.wrapper_path("claude")
@@ -1060,11 +1060,11 @@ async def _run_codex_agent(
     run_control = run_control or _AgentRunControl()
     try:
         async def run_codex_turn() -> str:
-            app_server_values: dict[str, Any] = dict(
-                codex_bin=codex_bin,
-                cwd=cwd,
-                env=run_control.subprocess_env(),
-            )
+            app_server_values: dict[str, Any] = {
+                "codex_bin": codex_bin,
+                "cwd": cwd,
+                "env": run_control.subprocess_env(),
+            }
             if sandbox is not None:
                 app_server_values["env"].update(sandbox.wrapper_env(cwd))
             if config.provider_mode == "custom":

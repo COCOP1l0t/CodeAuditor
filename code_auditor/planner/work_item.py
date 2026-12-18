@@ -43,7 +43,7 @@ _TRANSITIONS: dict[WorkItemStatus, frozenset[WorkItemStatus]] = {
         }
     ),
     WorkItemStatus.DONE: frozenset(),
-    WorkItemStatus.FAILED: frozenset(),
+    WorkItemStatus.FAILED: frozenset({WorkItemStatus.RUNNING}),
     WorkItemStatus.SKIPPED: frozenset(),
     WorkItemStatus.BLOCKED: frozenset(),
     WorkItemStatus.DROPPED: frozenset(),
@@ -95,6 +95,14 @@ class WorkItem:
             raise ValueError(
                 f"Invalid work item transition {self.status.value} -> {status.value} "
                 f"for {self.work_item_id}"
+            )
+        if (
+            self.status == WorkItemStatus.FAILED
+            and status == WorkItemStatus.RUNNING
+            and self.attempts >= self.max_attempts
+        ):
+            raise ValueError(
+                f"Work item {self.work_item_id} exhausted max attempts ({self.max_attempts})"
             )
         self.status = status
         if status == WorkItemStatus.RUNNING:

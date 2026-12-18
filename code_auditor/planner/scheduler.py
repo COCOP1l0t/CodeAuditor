@@ -96,18 +96,22 @@ class Scheduler:
 
     async def _run_concurrent(self, max_parallel: int) -> None:
         pending: deque[tuple[Intent, PlannerDecision]] = deque()
+        deferred: list[tuple[Intent, PlannerDecision]] = []
         recorded_decisions: set[str] = set()
         in_flight: dict[asyncio.Task[str], tuple[Intent, WorkItem]] = {}
         blocked = False
 
         try:
             while True:
+                planner_exhausted = False
                 while not blocked and len(in_flight) < max_parallel:
                     if not pending:
                         decision = self.planner.next(self.blackboard.view())
                         if decision is None or decision.done:
+                            planner_exhausted = True
                             break
                         if not decision.intents:
+                            planner_exhausted = True
                             break
                         if decision.decision_id in self._seen_decisions:
                             if in_flight:
@@ -130,6 +134,9 @@ class Scheduler:
                             reason = gate.reason or "budget exhausted"
                             self._record_budget_stop(reason, intent=intent)
                             raise PlannerBudgetError(reason)
+                        if gate.defer and in_flight:
+                            deferred.append((intent, decision))
+                            continue
                         logger.warning(
                             "Suppressing intent %s: %s", intent.intent_id, gate.reason
                         )
@@ -159,8 +166,13 @@ class Scheduler:
                 if not in_flight:
                     if blocked:
                         return
+                    if deferred:
+                        pending.extend(deferred)
+                        deferred.clear()
                     if pending:
                         continue
+                    if planner_exhausted:
+                        return
                     # Re-check planner once no tasks remain in flight.
                     decision = self.planner.next(self.blackboard.view())
                     if decision is None or decision.done or not decision.intents:
@@ -196,6 +208,10 @@ class Scheduler:
                 if blocked:
                     await self._cancel_in_flight(in_flight)
                     return
+
+                if deferred:
+                    pending.extendleft(reversed(deferred))
+                    deferred.clear()
         except asyncio.CancelledError:
             await self._cancel_in_flight(in_flight)
             raise
@@ -345,16 +361,20 @@ class Scheduler:
         )
         if self.model_pool is not None:
             spec = self.model_pool.resolve(intent)
+            new_constraints: dict[str, Any] | None = None
             if not model_name and spec.model:
                 new_constraints = {**intent.constraints, "model": spec.model}
-                if spec.reasoning_effort and not intent.constraints.get(
-                    "reasoning_effort"
-                ):
-                    new_constraints["reasoning_effort"] = spec.reasoning_effort
-                effective_intent = replace(intent, constraints=new_constraints)
                 model_name = spec.model
             elif not model_name:
                 model_name = spec.model
+            if spec.reasoning_effort and not intent.constraints.get(
+                "reasoning_effort"
+            ):
+                if new_constraints is None:
+                    new_constraints = dict(intent.constraints)
+                new_constraints["reasoning_effort"] = spec.reasoning_effort
+            if new_constraints is not None:
+                effective_intent = replace(intent, constraints=new_constraints)
         if not model_name:
             cfg = getattr(self.blackboard.context, "config", None)
             cfg_model = getattr(cfg, "model", None)

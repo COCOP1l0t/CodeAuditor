@@ -126,7 +126,12 @@ def main() -> int:
         if not args.apply:
             print("Preview only. Use --apply to install; /opt normally requires sudo.")
             return 0
-        kernel = tuple(int(part) for part in platform.release().split(".")[:2])
+        kernel_match = re.match(r"^(\d+)\.(\d+)", platform.release())
+        kernel = (
+            (int(kernel_match.group(1)), int(kernel_match.group(2)))
+            if kernel_match
+            else (0, 0)
+        )
         if kernel < (5, 6):
             raise ValueError("current gVisor releases require Linux 5.6 or newer")
         if destination.exists() or destination.is_symlink():

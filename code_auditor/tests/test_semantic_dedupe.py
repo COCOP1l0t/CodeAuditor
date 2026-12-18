@@ -188,3 +188,41 @@ def test_stage4_semantic_dedupe_moves_duplicate_pending_file(tmp_path: Path) -> 
     assert not second.exists()
     report = Path(config.output_dir) / "stage4-vulnerabilities" / "semantic-dedupe.json"
     assert json.loads(report.read_text(encoding="utf-8"))["filtered"] == 1
+
+
+def test_semantic_dedupe_does_not_leak_other_projects_when_current_has_no_history(
+    tmp_path: Path,
+) -> None:
+    from code_auditor.semantic_dedupe import DedupeCandidate
+
+    target = tmp_path / "new-project"
+    target.mkdir()
+    config = AuditConfig(target=str(target), output_dir=str(tmp_path / "out"))
+    other_project_entries = [
+        {"project": "other-project", "dedupe_key": "other-1", "title": "Other Bug"},
+    ]
+    candidate = DedupeCandidate(
+        candidate_id="F-1",
+        title="New Bug",
+        finding={"title": "New Bug", "location": "a.py:1"},
+        dedupe_key="new-1",
+    )
+    called = False
+
+    async def fail_if_called(*_args, **_kwargs) -> str:
+        nonlocal called
+        called = True
+        return '{"decision": "new", "matched_dedupe_key": "", "reason": ""}'
+
+    retained, _decisions = asyncio.run(
+        filter_semantic_duplicates(
+            [candidate],
+            other_project_entries,
+            config,
+            log_dir=str(tmp_path / "logs"),
+            label="Test",
+            run_agent_fn=fail_if_called,
+        )
+    )
+    assert retained == [candidate]
+    assert called is False

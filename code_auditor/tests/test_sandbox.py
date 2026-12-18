@@ -458,8 +458,8 @@ def test_remove_containers_by_filters_verifies_after_fourth_rm(monkeypatch) -> N
     assert ps_responses == []
 
     assert is_nonfatal_sandbox_cleanup_error(
-        "sandbox container cleanup could not be verified for abc: removal of container abc is already in progress"
-    )
-    assert is_nonfatal_sandbox_cleanup_error(
         "cannot remove sandbox container abc: removal already in progress"
+    )
+    assert not is_nonfatal_sandbox_cleanup_error(
+        "sandbox container cleanup could not be verified for abc: removal of container abc is already in progress"
     )

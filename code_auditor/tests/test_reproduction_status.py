@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from code_auditor.reproduction_status import _find_status_value, read_reproduction_status
 
 
@@ -40,3 +42,14 @@ def test_read_reproduction_status_handles_negated_report(tmp_path) -> None:
         encoding="utf-8",
     )
     assert read_reproduction_status(str(report)) == "not-reproduced"
+
+
+def test_reproduction_status_leading_reproduced_beats_false_positive_mention(
+    tmp_path: Path,
+) -> None:
+    report = tmp_path / "report.md"
+    report.write_text(
+        "**Reproduction Status:** reproduced (ruled out false positive)\n",
+        encoding="utf-8",
+    )
+    assert read_reproduction_status(str(report)) == "reproduced"

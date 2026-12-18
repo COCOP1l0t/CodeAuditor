@@ -601,3 +601,52 @@ async def test_task_errors_are_identical_between_modes(
     await orchestrator._run_audit_stages(static_config, reporter=None)
 
     assert legacy_config.task_errors == static_config.task_errors == errors
+
+
+def test_retryable_failed_work_item_reopens_cleanly(tmp_path: Path) -> None:
+    from code_auditor.checkpoint import CheckpointManager
+    from code_auditor.planner.adapters import RunContext
+    from code_auditor.planner.blackboard import RunBlackboard
+    from code_auditor.planner.budget import Budget
+    from code_auditor.planner.intent import Intent, Subject
+    from code_auditor.planner.policy import DispatchPolicy
+    from code_auditor.planner.work_item import WorkItemStatus
+    from code_auditor.stage_state import StageStateStore
+
+    config = _config(tmp_path, "retryable")
+    ctx = RunContext(
+        config=config,
+        checkpoint=CheckpointManager(config.output_dir, False),
+        stage_state=StageStateStore(config.output_dir),
+    )
+    bb = RunBlackboard(ctx)
+    policy = DispatchPolicy(Budget())
+    intent1 = Intent(
+        intent_id="i-1",
+        run_id=1,
+        kind="hunt",
+        stage=3,
+        subject=Subject("analysis_unit", "AU-01"),
+        idempotency_key="stage3:AU-01",
+        constraints={"retryable": True},
+    )
+    item = bb.start(intent1)
+    bb.fail(item, RuntimeError("transient"))
+    assert "stage3:AU-01" in bb.view().failed_keys
+
+    intent2 = Intent(
+        intent_id="i-2",
+        run_id=1,
+        kind="hunt",
+        stage=3,
+        subject=Subject("analysis_unit", "AU-01"),
+        idempotency_key="stage3:AU-01",
+        constraints={"retryable": True},
+    )
+    assert policy.evaluate(intent2, bb.view()).allowed is True
+    retried = bb.start(intent2)
+    assert retried is item
+    assert retried.status == WorkItemStatus.RUNNING
+    assert retried.attempts == 2
+    assert "stage3:AU-01" not in bb.view().failed_keys
+    assert "stage3:AU-01" in bb.view().running_keys

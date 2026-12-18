@@ -26,16 +26,13 @@ def validate_stage3_file(file_path: str) -> list[ValidationIssue]:
         if key not in data or not data[key]
     ]
 
-    severity = data.get("preliminary_severity", "")
-    if (
-        isinstance(severity, str)
-        and severity
-        and severity.lower() not in STAGE3_SEVERITIES
-    ):
-        validation_issues.append(ValidationIssue(
-            description=f'Invalid preliminary_severity: "{severity}".',
-            expected="One of: Critical, High, Medium, Low.",
-            fix="Change preliminary_severity to one of: Critical, High, Medium, Low.",
-        ))
+    severity = data.get("preliminary_severity")
+    if severity is not None and severity != "":
+        if not isinstance(severity, str) or severity.lower() not in STAGE3_SEVERITIES:
+            validation_issues.append(ValidationIssue(
+                description=f'Invalid preliminary_severity: "{severity}".',
+                expected="One of: Critical, High, Medium, Low.",
+                fix="Change preliminary_severity to one of: Critical, High, Medium, Low.",
+            ))
 
     return validation_issues

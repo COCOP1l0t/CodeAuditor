@@ -45,15 +45,19 @@ def validate_stage4_file(file_path: str) -> list[ValidationIssue]:
 
     trace = data.get("data_flow_trace")
     if isinstance(trace, dict):
-        validation_issues.extend(
-            ValidationIssue(
-                description=f'"data_flow_trace" is missing required key: "{subkey}".',
-                expected=f'"data_flow_trace" must contain "{subkey}".',
-                fix=f'Add "{subkey}" to the "data_flow_trace" object.',
-            )
-            for subkey in STAGE4_DATA_FLOW_TRACE_FIELDS
-            if subkey not in trace
-        )
+        for subkey in STAGE4_DATA_FLOW_TRACE_FIELDS:
+            if subkey not in trace:
+                validation_issues.append(ValidationIssue(
+                    description=f'"data_flow_trace" is missing required key: "{subkey}".',
+                    expected=f'"data_flow_trace" must contain "{subkey}".',
+                    fix=f'Add "{subkey}" to the "data_flow_trace" object.',
+                ))
+            elif subkey != "neutralizing_checks" and _is_blank(trace[subkey]):
+                validation_issues.append(ValidationIssue(
+                    description=f'"data_flow_trace.{subkey}" must not be blank.',
+                    expected=f'A non-empty "{subkey}" value inside "data_flow_trace".',
+                    fix=f'Populate "data_flow_trace.{subkey}".',
+                ))
         chain = trace.get("propagation_chain")
         if chain is not None and not isinstance(chain, list):
             validation_issues.append(ValidationIssue(

@@ -238,11 +238,8 @@ def is_nonfatal_sandbox_cleanup_error(error: BaseException | str) -> bool:
     """
     message = str(error).casefold()
     return (
-        "already in progress" in message
-        and (
-            "cannot remove sandbox container" in message
-            or "sandbox container cleanup could not be verified" in message
-        )
+        "cannot remove sandbox container" in message
+        and "already in progress" in message
     )
 
 

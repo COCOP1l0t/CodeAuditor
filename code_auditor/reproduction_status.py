@@ -15,7 +15,9 @@ _COMPOUND_STATUS_PATTERN = re.compile(
 # or list bullet. Checked before the negation heuristic so a genuine success
 # whose narrative mentions an earlier failed attempt is not misread.
 _LEADING_REPRODUCED_PATTERN = re.compile(
-    r"^\s*(?:[-*+]\s*)?(?:reproduction\s+status\s*[:=\-]\s*)?reproduced\b",
+    r"^\s*(?:[#>*+-]+\s*|\|\s*)*(?:\*\*|__|`)*"
+    r"(?:reproduction\s+status(?:\*\*|__|`)*\s*(?:[:=\-]|\|)\s*(?:\*\*|__|`)*)?"
+    r"reproduced\b",
     re.IGNORECASE,
 )
 _BARE_REPRODUCED_PATTERN = re.compile(r"\breproduced\b", re.IGNORECASE)
@@ -52,13 +54,19 @@ def _normalize_status(raw_status: str) -> str:
 
 
 def _find_status_value(text: str) -> str | None:
-    match = _COMPOUND_STATUS_PATTERN.search(text)
-    if match:
-        status = _normalize_status(match.group(1))
-        return status if status in VALID_STATUSES else None
-
     if _LEADING_REPRODUCED_PATTERN.match(text):
         return "reproduced"
+
+    match = _COMPOUND_STATUS_PATTERN.search(text)
+    if match:
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        status = _normalize_status(match.group(1))
+        if status == "false-positive" and re.search(
+            r"\b(?:not|no|ruled\s+out|not\s+a)\s*$", prefix.strip(), re.IGNORECASE
+        ):
+            pass
+        elif status in VALID_STATUSES:
+            return status
 
     if _has_negated_reproduction(text):
         return "not-reproduced"
@@ -76,7 +84,7 @@ def read_reproduction_status(report_path: str) -> str | None:
     title. Prefer explicit status lines, then fall back to the opening text.
     """
     try:
-        content = Path(report_path).read_text(errors="replace")
+        content = Path(report_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
 

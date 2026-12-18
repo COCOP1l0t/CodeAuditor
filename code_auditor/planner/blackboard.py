@@ -54,6 +54,7 @@ class BlackboardView:
     completed_keys: frozenset[str] = frozenset()
     dropped_keys: frozenset[str] = frozenset()
     failed_keys: frozenset[str] = frozenset()
+    blocked_keys: frozenset[str] = frozenset()
     completed_intents: frozenset[str] = frozenset()
     running_keys: frozenset[str] = frozenset()
     items: Mapping[str, WorkItem] = field(
@@ -267,6 +268,7 @@ class RunBlackboard:
             completed_keys=frozenset(self._completed),
             dropped_keys=frozenset(self._dropped),
             failed_keys=frozenset(self._failed),
+            blocked_keys=frozenset(self._blocked),
             completed_intents=frozenset(self._completed_intents),
             running_keys=frozenset(self._running),
             items=MappingProxyType(dict(self._items)),
@@ -278,9 +280,23 @@ class RunBlackboard:
     def start(self, intent: Intent) -> WorkItem:
         existing = self._items.get(intent.idempotency_key)
         if existing is not None:
-            raise RuntimeError(
-                f"Work item {intent.idempotency_key} was already dispatched"
+            can_retry = (
+                existing.status == WorkItemStatus.FAILED
+                and bool(intent.constraints.get("retryable"))
+                and existing.attempts < existing.max_attempts
             )
+            if not can_retry:
+                raise RuntimeError(
+                    f"Work item {intent.idempotency_key} was already dispatched"
+                )
+            existing.intent_id = intent.intent_id
+            existing.assigned_intent_id = intent.intent_id
+            self.journal.record_intent(intent)
+            existing.transition(WorkItemStatus.RUNNING, detail="retried")
+            self._failed.discard(existing.work_item_id)
+            self._running.add(existing.work_item_id)
+            self.journal.record_work_item(existing)
+            return existing
         item = WorkItem.from_intent(intent)
         self.journal.record_intent(intent)
         item.transition(WorkItemStatus.RUNNING, detail="dispatched")
@@ -292,7 +308,7 @@ class RunBlackboard:
         return item
 
     def _record_report_signals(self, item: WorkItem, report: WorkerReport) -> None:
-        from code_auditor.observations import OBSERVATION_KINDS, compute_observation_id
+        from code_auditor.observations import ObservationRecord
 
         facts = tuple(getattr(report, "facts", ()) or ())
         observations = tuple(getattr(report, "observations", ()) or ())
@@ -304,45 +320,42 @@ class RunBlackboard:
         for obs in observations:
             if not isinstance(obs, dict):
                 continue
-            obs_copy = dict(obs)
-            obs_kind = str(obs_copy.get("kind") or "").strip()
-            if obs_kind not in OBSERVATION_KINDS:
-                continue
-            file_path = str(
-                obs_copy.get("file_path") or obs_copy.get("file") or ""
-            ).strip()
-            function_name = obs_copy.get("function_name") or obs_copy.get("function")
-            conclusion = str(obs_copy.get("conclusion") or "").strip()
-            obs_id = str(obs_copy.get("observation_id") or "").strip()
-            if not obs_id and file_path and conclusion:
-                obs_id = compute_observation_id(
+            try:
+                normalized = ObservationRecord.from_raw(
                     run_id,
-                    file_path,
-                    str(function_name) if function_name else None,
-                    obs_kind,
-                    conclusion,
+                    obs,
+                    source_work_item=item.work_item_id,
                 )
-            if obs_id:
-                obs_copy["observation_id"] = obs_id
-            obs_copy.setdefault("source_work_item", item.work_item_id)
+            except ValueError:
+                continue
+            obs_copy = dict(obs)
+            obs_copy["kind"] = normalized.kind
+            obs_copy["file_path"] = normalized.file_path
+            if normalized.function_name is not None:
+                obs_copy["function_name"] = normalized.function_name
+            if normalized.lines is not None:
+                obs_copy["lines"] = normalized.lines
+            obs_copy["conclusion"] = normalized.conclusion
+            obs_copy["evidence"] = list(normalized.evidence)
+            obs_copy["observation_id"] = normalized.observation_id
+            obs_copy["source_work_item"] = normalized.source_work_item
             self._observations.append(obs_copy)
             obs_record: dict[str, Any] = {
+                "observation_id": normalized.observation_id,
                 "intent_id": str(obs_copy.get("intent_id") or item.intent_id),
                 "subject_type": str(
                     obs_copy.get("subject_type") or item.subject_type
                 ),
                 "subject_id": str(obs_copy.get("subject_id") or item.subject_id),
-                "kind": obs_kind,
-                "file_path": file_path,
-                "function_name": str(function_name) if function_name else None,
-                "lines": obs_copy.get("lines"),
-                "conclusion": conclusion,
-                "evidence": list(obs_copy.get("evidence") or ()),
-                "source_work_item": str(obs_copy.get("source_work_item")),
+                "kind": normalized.kind,
+                "file_path": normalized.file_path,
+                "function_name": normalized.function_name,
+                "lines": normalized.lines,
+                "conclusion": normalized.conclusion,
+                "evidence": list(normalized.evidence),
+                "source_work_item": normalized.source_work_item,
                 "payload": obs_copy,
             }
-            if obs_id:
-                obs_record["observation_id"] = obs_id
             self.journal.record_observation(obs_record)
         for fu in followups:
             if isinstance(fu, dict):

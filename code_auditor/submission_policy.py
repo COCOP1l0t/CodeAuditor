@@ -109,9 +109,17 @@ def enforce_email_policy(disclosure_dir: str, policy: SubmissionPolicy) -> None:
         "X-CodeAuditor-Policy: target rejects AI-generated or AI-assisted reports\n"
     )
     marker = "INTERNAL DRAFT — DO NOT SEND WITHOUT INDEPENDENT HUMAN VALIDATION\n\n"
-    if text.startswith("Subject:"):
-        first, separator, rest = text.partition("\n\n")
-        text = first + "\n" + header + separator + marker + rest
+    normalized = text.replace("\r\n", "\n")
+    blank_match = re.search(r"\n[ \t]*\n", normalized)
+    has_header_block = bool(
+        re.match(r"^[A-Za-z][A-Za-z-]*:\s*", normalized)
+    )
+    if has_header_block and blank_match is not None:
+        head = normalized[: blank_match.start()]
+        body = normalized[blank_match.end() :]
+        updated = head + "\n" + header + "\n" + marker + body
+    elif has_header_block:
+        updated = normalized.rstrip("\n") + "\n" + header + "\n" + marker
     else:
-        text = header + "\n" + marker + text
-    email_path.write_text(text, encoding="utf-8")
+        updated = header + "\n" + marker + normalized
+    write_private_bytes_atomic(email_path, updated.encode("utf-8"))

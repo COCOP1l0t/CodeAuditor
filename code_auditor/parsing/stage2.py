@@ -23,8 +23,10 @@ def parse_au_files(result_dir: str) -> list[AnalysisUnit]:
         path = os.path.join(result_dir, name)
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                json.load(f)
+                loaded = json.load(f)
         except (json.JSONDecodeError, OSError, UnicodeError):
+            continue
+        if not isinstance(loaded, dict):
             continue
 
         au_id = f"AU-{m.group(1)}"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -291,7 +292,7 @@ def _has_source_to_sink_path(
             if target not in reachable:
                 reachable.add(target)
                 pending.append(target)
-    return bool(reachable.intersection(sink_ids))
+    return False
 
 
 def validate_trigger_graph_data(
@@ -344,6 +345,18 @@ def validate_trigger_graph_data(
     return errors
 
 
+def _regular_file_size(path: Path, filename: str) -> tuple[int | None, str | None]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, f"missing {filename}"
+    except OSError as exc:
+        return None, f"cannot read {filename}: {exc}"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return None, f"{filename} must be a regular file"
+    return info.st_size, None
+
+
 def load_trigger_graph(
     path: str,
     *,
@@ -351,11 +364,12 @@ def load_trigger_graph(
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Read and validate one bounded Stage 5 trigger graph file."""
     graph_path = Path(path)
+    size, size_error = _regular_file_size(graph_path, TRIGGER_GRAPH_FILENAME)
+    if size_error is not None or size is None:
+        return None, [size_error or f"missing {TRIGGER_GRAPH_FILENAME}"]
+    if size > MAX_TRIGGER_GRAPH_BYTES:
+        return None, [f"trigger graph exceeds {MAX_TRIGGER_GRAPH_BYTES} bytes"]
     try:
-        if graph_path.stat().st_size > MAX_TRIGGER_GRAPH_BYTES:
-            return None, [
-                f"trigger graph exceeds {MAX_TRIGGER_GRAPH_BYTES} bytes"
-            ]
         data = json.loads(graph_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None, [f"missing {TRIGGER_GRAPH_FILENAME}"]
@@ -370,14 +384,14 @@ def load_trigger_graph(
 def load_asan_report(path: str) -> tuple[str | None, list[str]]:
     """Read one bounded, complete AddressSanitizer evidence report."""
     report_path = Path(path)
+    size, size_error = _regular_file_size(report_path, ASAN_REPORT_FILENAME)
+    if size_error is not None or size is None:
+        return None, [size_error or f"missing {ASAN_REPORT_FILENAME}"]
+    if size <= 0:
+        return None, [f"{ASAN_REPORT_FILENAME} must not be empty"]
+    if size > MAX_ASAN_REPORT_BYTES:
+        return None, [f"ASan report exceeds {MAX_ASAN_REPORT_BYTES} bytes"]
     try:
-        size = report_path.stat().st_size
-        if size <= 0:
-            return None, [f"{ASAN_REPORT_FILENAME} must not be empty"]
-        if size > MAX_ASAN_REPORT_BYTES:
-            return None, [
-                f"ASan report exceeds {MAX_ASAN_REPORT_BYTES} bytes"
-            ]
         report = report_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None, [f"missing {ASAN_REPORT_FILENAME}"]

@@ -92,7 +92,12 @@ def _reconstruct_intent(
     if not kind:
         raise ValueError(f"Intent record {intent_id!r} is missing 'kind'")
     raw_stage = record.get("stage")
-    stage = int(raw_stage) if raw_stage is not None else INTENT_STAGE[kind]
+    if raw_stage is not None:
+        stage = int(raw_stage)
+    elif kind in INTENT_STAGE:
+        stage = INTENT_STAGE[kind]
+    else:
+        raise ValueError(f"Unknown intent kind {kind!r} in intent record {intent_id!r}")
 
     raw_run_id = record.get("run_id")
     resolved_run_id = (

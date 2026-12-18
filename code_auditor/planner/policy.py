@@ -27,6 +27,9 @@ class GateDecision:
     record_drop: bool = True
     # Whether the denial must halt the entire run (e.g. budget exhaustion).
     stop_run: bool = False
+    # Whether the denial is transient because an upstream dependency is still
+    # running in flight; the concurrent scheduler should defer rather than drop.
+    defer: bool = False
 
 
 class DispatchPolicy:
@@ -39,6 +42,7 @@ class DispatchPolicy:
         completed_keys: frozenset[str] = getattr(view, "completed_keys", frozenset())
         dropped_keys: frozenset[str] = getattr(view, "dropped_keys", frozenset())
         failed_keys: frozenset[str] = getattr(view, "failed_keys", frozenset())
+        blocked_keys: frozenset[str] = getattr(view, "blocked_keys", frozenset())
         running_keys: frozenset[str] = getattr(view, "running_keys", frozenset())
         completed_intents: frozenset[str] = getattr(view, "completed_intents", frozenset())
         items = getattr(view, "items", {})
@@ -49,6 +53,8 @@ class DispatchPolicy:
             return GateDecision(False, "already running", record_drop=False)
         if intent.idempotency_key in dropped_keys:
             return GateDecision(False, "already dropped", record_drop=False)
+        if intent.idempotency_key in blocked_keys:
+            return GateDecision(False, "already blocked", record_drop=False)
         if intent.idempotency_key in failed_keys:
             item = items.get(intent.idempotency_key) if hasattr(items, "get") else None
             retryable = bool(
@@ -73,6 +79,16 @@ class DispatchPolicy:
             return GateDecision(False, "dependency dropped")
         if any(key in failed_keys for key in effective_deps):
             return GateDecision(False, "dependency failed")
+        if any(key in blocked_keys for key in effective_deps):
+            return GateDecision(False, "dependency blocked")
+        running_deps = [key for key in effective_deps if key in running_keys]
+        if running_deps:
+            return GateDecision(
+                False,
+                f"dependency in flight: {running_deps[0]}",
+                record_drop=False,
+                defer=True,
+            )
         missing = [
             key
             for key in effective_deps

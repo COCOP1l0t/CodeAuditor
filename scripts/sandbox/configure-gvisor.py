@@ -135,7 +135,7 @@ def main() -> int:
     except subprocess.CalledProcessError:
         # Do not echo daemon diagnostics containing unrelated configuration secrets.
         parser.exit(1, "dockerd rejected the candidate; original configuration was preserved.\n")
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f"Docker runtime configuration failed: {exc}\n")
 
 

@@ -553,18 +553,40 @@ async def _run_group(
                     results.append(result)
                     continue
 
-                stage6_report = await _complete_stage6_disclosure(
-                    store,
-                    run_id,
-                    output_dir,
-                    candidate,
-                    stage5_report,
-                    config,
-                    checkpoint,
-                )
+                try:
+                    stage6_report = await _complete_stage6_disclosure(
+                        store,
+                        run_id,
+                        output_dir,
+                        candidate,
+                        stage5_report,
+                        config,
+                        checkpoint,
+                    )
+                except Exception as stage6_exc:
+                    expected_disclosure = (
+                        Path(output_dir)
+                        / "stage6-disclosures"
+                        / candidate.vuln_id
+                        / "disclosure"
+                        / "report.md"
+                    )
+                    if not (
+                        _is_nonfatal_cleanup_error(stage6_exc)
+                        and expected_disclosure.is_file()
+                    ):
+                        raise
+                    stage6_report = str(expected_disclosure)
+                    warning_msg = f"{candidate.project}/{candidate.vuln_id}: {stage6_exc}"
+                    warnings.append(warning_msg)
+                    result["warning"] = warning_msg
+                    store.persist_artifacts(run_id, output_dir)
                 result["result"] = "reproduced"
                 result["stage5_report"] = stage5_report
                 result["stage6_report"] = stage6_report
+            except asyncio.CancelledError:
+                errors.append(f"{candidate.project}/{candidate.vuln_id}: cancelled")
+                raise
             except Exception as exc:
                 message = f"{candidate.project}/{candidate.vuln_id}: {exc}"
                 logger.exception("Backfill failed for %s", message)
@@ -575,10 +597,25 @@ async def _run_group(
                     provider_unavailable = True
                     raise BackfillProviderUnavailable(message) from exc
             results.append(result)
+    except asyncio.CancelledError:
+        if not errors:
+            errors.append("backfill cancelled")
+        provider_unavailable = True
+        raise
     finally:
         if not config.sandbox_enabled and config.poc_worktree:
-            await cleanup_poc_worktree(first.target, output_dir, config.poc_worktree)
-        finish_run_trajectory(config, trajectory_root)
+            try:
+                await cleanup_poc_worktree(first.target, output_dir, config.poc_worktree)
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "Backfill: failed to clean up PoC worktree %s: %s",
+                    config.poc_worktree,
+                    cleanup_exc,
+                )
+        try:
+            finish_run_trajectory(config, trajectory_root)
+        except Exception as traj_exc:
+            logger.warning("Backfill: failed to finish run trajectory: %s", traj_exc)
         status = (
             RUN_FAILED
             if provider_unavailable or (errors and len(errors) == len(candidates))
@@ -620,6 +657,26 @@ async def _run_group(
     return results
 
 
+def _partition_non_colliding_batches(
+    group: list[BackfillCandidate],
+) -> list[list[BackfillCandidate]]:
+    """Split a same-commit group into sub-batches with unique vuln_ids."""
+    batches: list[list[BackfillCandidate]] = []
+    batch_ids: list[set[str]] = []
+    for candidate in group:
+        placed = False
+        for batch, seen in zip(batches, batch_ids, strict=True):
+            if candidate.vuln_id not in seen:
+                batch.append(candidate)
+                seen.add(candidate.vuln_id)
+                placed = True
+                break
+        if not placed:
+            batches.append([candidate])
+            batch_ids.append({candidate.vuln_id})
+    return batches
+
+
 async def run_backfill(
     store: AuditStore,
     settings: WebSettings,
@@ -636,16 +693,12 @@ async def run_backfill(
 
     results: list[dict[str, Any]] = []
     for group in grouped.values():
-        ids = [candidate.vuln_id for candidate in group]
-        if len(ids) != len(set(ids)):
-            raise ValueError(
-                f"recovery group has colliding vulnerability IDs: {ids}"
+        for batch in _partition_non_colliding_batches(group):
+            results.extend(
+                await _run_group(
+                    store, settings, batch, backend=backend, model=model
+                )
             )
-        results.extend(
-            await _run_group(
-                store, settings, group, backend=backend, model=model
-            )
-        )
     return results
 
 

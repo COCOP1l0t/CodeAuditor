@@ -34,7 +34,7 @@ def list_local_wikis(
             continue
 
         is_wiki = resolved != base and (
-            ".git" in dirs or "index.md" in files
+            ".git" in dirs or ".git" in files or "index.md" in files
         )
         if is_wiki:
             name = Path(resolved).relative_to(base).as_posix()

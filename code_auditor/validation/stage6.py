@@ -12,7 +12,6 @@ from pathlib import Path, PurePosixPath
 
 from ..config import ValidationIssue
 from ..cvss import report_score_errors
-from ..disclosures import extract_email_subject
 from ..retention import RetentionError, load_retain_manifest
 
 # Canonical section -> accepted heading spellings (casefolded). Stage 5 retest
@@ -62,7 +61,7 @@ _INTERNAL_ID_RE = re.compile(
 _INTERNAL_PATH_RE = re.compile(
     r"/home/[^/\s]+/\.code_auditor/|/tmp/code-auditor/|stage[456]-(?:disclosures|pocs|vulnerabilities)/"
 )
-_BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
 _HEADER_LINE_RE = re.compile(r"[A-Za-z][A-Za-z-]*:")
 
 
@@ -77,7 +76,11 @@ def _report_sections(text: str) -> tuple[dict[str, str], bool]:
             token = marker[1]
             if not fence:
                 fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence):
+            elif (
+                token[0] == fence[0]
+                and len(token) >= len(fence)
+                and not line[marker.end() :].strip()
+            ):
                 fence = ""
             for _, key in active:
                 sections[key].append(line)
@@ -118,10 +121,19 @@ def _validate_report_document(report: str, issue: Callable[[str], None]) -> None
         issue("Internal workspace path in disclosure report")
 
 
+def _email_has_subject(email: str) -> bool:
+    head = _BLANK_LINE_RE.split(email, maxsplit=1)[0]
+    for line in head.splitlines():
+        if line.lower().startswith("subject:") and line.split(":", 1)[1].strip():
+            return True
+    return False
+
+
 def _validate_email_document(
     base: Path, email: str, issue: Callable[[str], None]
 ) -> None:
-    if not extract_email_subject(str(base / "email.txt")):
+    del base
+    if not _email_has_subject(email):
         issue("Missing Subject line in disclosure email header")
     if not _BLANK_LINE_RE.search(email):
         issue("Disclosure email must separate headers and body with a blank line")

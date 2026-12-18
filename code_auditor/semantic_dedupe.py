@@ -126,17 +126,15 @@ async def filter_semantic_duplicates(
     transient model issue cannot silently discard a genuine finding.
     """
     project = os.path.basename(os.path.realpath(config.target))
-    same_project_entries = [
+    # Keep entries belonging to this project plus untagged legacy rows that
+    # predate project tracking; never leak disclosures explicitly tagged with
+    # another project into this project's dedupe prompt.
+    known_entries = [
         entry
         for entry in known_entries
         if isinstance(entry, Mapping)
-        and str(entry.get("project") or "") == project
+        and (not entry.get("project") or str(entry.get("project")) == project)
     ]
-    # Cross-project entries are useful only as a fallback for installations
-    # whose older rows predate project tracking. Otherwise they add noise and
-    # can cause unrelated projects to be discussed in dedupe decisions.
-    if same_project_entries:
-        known_entries = same_project_entries
     inventory = _normalize_inventory(known_entries)
     known_by_key = {
         entry["dedupe_key"]: entry.get("title", entry["dedupe_key"])
@@ -302,8 +300,9 @@ def write_dedupe_report(path: str, decisions: Sequence[DedupeDecision]) -> None:
             for item in decisions
         ],
     }
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as stream:
-        json.dump(payload, stream, indent=2, ensure_ascii=False)
-        stream.write("\n")
-    os.replace(tmp, path)
+    from .secure_fs import write_private_bytes_atomic
+
+    write_private_bytes_atomic(
+        path,
+        (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+    )

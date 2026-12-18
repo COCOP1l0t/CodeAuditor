@@ -206,12 +206,12 @@ class OutboxGate:
         action = self._require_approved(action_id)
         try:
             result = executor(action)
-        except Exception as exc:
+        except BaseException as exc:
             self.store.mark_outbox_executed(
                 self.run_id,
                 action_id,
                 status=OutboxStatus.FAILED.value,
-                error=str(exc),
+                error=str(exc) or type(exc).__name__,
             )
             raise
         row = self.store.mark_outbox_executed(
@@ -234,12 +234,12 @@ class OutboxGate:
             result = (
                 await raw_result if inspect.isawaitable(raw_result) else raw_result
             )
-        except Exception as exc:
+        except BaseException as exc:
             self.store.mark_outbox_executed(
                 self.run_id,
                 action_id,
                 status=OutboxStatus.FAILED.value,
-                error=str(exc),
+                error=str(exc) or type(exc).__name__,
             )
             raise
         row = self.store.mark_outbox_executed(

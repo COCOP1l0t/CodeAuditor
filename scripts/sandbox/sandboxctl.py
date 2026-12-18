@@ -12,11 +12,13 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from typing import Literal
+
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
 
 
-def verify(runtime: str) -> int:
+def verify(runtime: Literal["docker-default", "runc", "runsc"]) -> int:
     from code_auditor.config import AuditConfig
     from code_auditor.sandbox import DockerScratch
 

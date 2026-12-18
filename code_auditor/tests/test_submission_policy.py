@@ -62,3 +62,29 @@ def test_writes_machine_readable_policy(tmp_path: Path) -> None:
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["schema_version"] == 1
     assert payload["submission_ready"] is False
+
+
+def test_enforce_email_policy_preserves_crlf_and_non_subject_first_header(
+    tmp_path: Path,
+) -> None:
+    from code_auditor.submission_policy import SubmissionPolicy
+
+    email = tmp_path / "email.txt"
+    email.write_bytes(b"To: security@example.com\r\nSubject: Bug\r\n\r\nDetails here.\r\n")
+    policy = SubmissionPolicy(
+        submission_ready=False,
+        ai_generated_reports_allowed=False,
+        human_attestation_required=True,
+        reporting_url="",
+        escalation_email="",
+        reason="Target forbids AI reports",
+        source="SECURITY.md",
+        quote="No AI reports",
+    )
+    enforce_email_policy(str(tmp_path), policy)
+    updated = email.read_text(encoding="utf-8")
+    head, body = updated.split("\n\n", 1)
+    assert head.startswith("To: security@example.com\nSubject: Bug\n")
+    assert "X-CodeAuditor-Submission: blocked" in head
+    assert body.startswith("INTERNAL DRAFT")
+    assert "Details here." in body

@@ -91,9 +91,13 @@ class StaticPipelinePlanner:
         for intent in self._intents:
             if intent.intent_id in view.completed_intents:
                 continue
-            if intent.idempotency_key in view.completed_keys:
-                continue
-            if intent.idempotency_key in view.dropped_keys:
+            if (
+                intent.idempotency_key in view.completed_keys
+                or intent.idempotency_key in view.running_keys
+                or intent.idempotency_key in view.dropped_keys
+                or intent.idempotency_key in view.failed_keys
+                or intent.idempotency_key in view.blocked_keys
+            ):
                 continue
             return PlannerDecision(
                 decision_id=f"decision-{intent.intent_id}",

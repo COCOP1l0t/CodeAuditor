@@ -103,7 +103,8 @@ def validate_stage2_au_file(file_path: str) -> list[ValidationIssue]:
             expected="A short description of what this unit covers.",
             fix='Add a "description" field.',
         ))
-    if _is_blank(data.get("files")):
+    files_val = data.get("files")
+    if not isinstance(files_val, list) or not files_val or all(_is_blank(f) for f in files_val):
         issues.append(ValidationIssue(
             description=f'{name}: missing or empty "files".',
             expected="A non-empty array of source file paths.",
@@ -163,7 +164,8 @@ def validate_triage_file(file_path: str, max_aus: int = DEFAULT_MAX_ANALYSIS_UNI
             if _is_blank(entry.get(field))
         )
 
-        if _is_blank(entry.get("files")):
+        triage_files = entry.get("files")
+        if not isinstance(triage_files, list) or not triage_files or all(_is_blank(f) for f in triage_files):
             issues.append(ValidationIssue(
                 description=f'triage.json[{i}]: missing or empty "files".',
                 expected="A non-empty array of file paths.",

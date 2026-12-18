@@ -182,7 +182,11 @@ def _validate_trajectories(path_value: str) -> bool:
             path
             for path in root.rglob("*.json")
             if path.is_file()
-            and ("trajectories" in path.parts or path.name.startswith("trajectory"))
+            and (
+                root.name == "trajectories"
+                or "trajectories" in path.relative_to(root).parts
+                or path.name.startswith("trajectory")
+            )
         )
     entries = []
     documents: list[tuple[Path, dict, dict]] = []

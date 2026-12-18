@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -95,37 +96,55 @@ def _persist_draft(
     """
     if source.resolve() == destination.resolve():
         return False
-    if os.path.lexists(destination):
-        if destination.is_symlink() or not destination.is_dir():
-            raise ValueError("disclosure draft destination is not a real directory")
-        shutil.rmtree(destination)
-    destination.mkdir(parents=True, mode=0o700)
-    total = 0
-    for path in sorted(source.rglob("*")):
-        relative = path.relative_to(source)
-        if path.is_symlink():
-            raise ValueError(f"disclosure draft contains a symlink: {relative}")
-        if path.is_dir():
-            (destination / relative).mkdir(mode=0o700, exist_ok=True)
-            continue
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(
-                f"disclosure draft contains a non-regular file: {relative}"
-            )
-        if info.st_size > max_file_bytes:
-            raise ValueError(f"disclosure draft file exceeds size limit: {relative}")
-        total += info.st_size
-        if total > max_total_bytes:
-            raise ValueError("disclosure draft exceeds the total size limit")
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, target, follow_symlinks=False)
-        # Preserve the source permission bits, matching the retention exporter:
-        # reproduce.sh must stay owner-executable or the retain manifest rejects
-        # the persisted draft.
-        os.chmod(target, stat.S_IMODE(info.st_mode))
-    return True
+    if os.path.lexists(destination) and (destination.is_symlink() or not destination.is_dir()):
+        raise ValueError("disclosure draft destination is not a real directory")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(
+        tempfile.mkdtemp(prefix=f".{destination.name}-staging-", dir=destination.parent)
+    )
+    os.chmod(staging, 0o700)
+    backup: Path | None = None
+    try:
+        total = 0
+        for path in sorted(source.rglob("*")):
+            relative = path.relative_to(source)
+            if path.is_symlink():
+                raise ValueError(f"disclosure draft contains a symlink: {relative}")
+            if path.is_dir():
+                (staging / relative).mkdir(mode=0o700, exist_ok=True)
+                continue
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(
+                    f"disclosure draft contains a non-regular file: {relative}"
+                )
+            if info.st_size > max_file_bytes:
+                raise ValueError(f"disclosure draft file exceeds size limit: {relative}")
+            total += info.st_size
+            if total > max_total_bytes:
+                raise ValueError("disclosure draft exceeds the total size limit")
+            target = staging / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target, follow_symlinks=False)
+            # Preserve owner permission bits only (never group/world write or
+            # setuid/setgid/sticky bits from sandbox files).
+            os.chmod(target, stat.S_IMODE(info.st_mode) & 0o700)
+        if os.path.lexists(destination):
+            backup = destination.parent / f".{destination.name}-backup-{os.getpid()}"
+            if os.path.lexists(backup):
+                shutil.rmtree(backup)
+            os.replace(destination, backup)
+        os.replace(staging, destination)
+        if backup is not None and os.path.lexists(backup):
+            shutil.rmtree(backup, ignore_errors=True)
+        return True
+    except BaseException:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        if backup is not None and os.path.lexists(backup) and not os.path.lexists(destination):
+            with contextlib.suppress(OSError):
+                os.replace(backup, destination)
+        raise
 
 
 def _record_draft_issues(draft: Path, issues: list[ValidationIssue]) -> str:
@@ -172,7 +191,7 @@ async def run_reproduction_review(
     if config.sandbox_enabled:
         scratch_cm = docker_scratch(
             config,
-            f"reproduction-review-{candidate['vuln_id']}",
+            f"reproduction-review-{candidate.get('vuln_id') or 'unknown'}",
             source_commit=config.poc_source_commit or "",
             logger=logger,
             scratch_factory=DockerScratch,
@@ -287,7 +306,6 @@ async def run_reproduction_review(
                     "invalid refreshed disclosure draft: "
                     + "; ".join(issue.description for issue in issues)
                 )
-            secure_generated_manifest_mode(str(persistent_draft))
             load_retain_manifest(
                 str(persistent_draft),
                 required_paths=_DRAFT_REQUIRED_PATHS,

@@ -50,6 +50,19 @@ def write_execution_record(directory: Path, record: dict[str, Any]) -> None:
     write_private_bytes_atomic(directory / filename, payload.encode("utf-8"))
 
 
+def _parse_execution_record_bytes(name: str, payload: bytes) -> dict[str, Any] | None:
+    if len(payload) > MAX_RECORD_BYTES:
+        return None
+    record = json.loads(payload)
+    if (
+        isinstance(record, dict)
+        and record.get("schema_version") in {1, 2}
+        and f"{record.get('execution_id')}.json" == name
+    ):
+        return record
+    return None
+
+
 def read_execution_records(
     directory: Path | str, *, parent_fd: int | None = None,
 ) -> list[dict[str, Any]]:
@@ -67,15 +80,8 @@ def read_execution_records(
                 info = require_regular_file(path)
                 if info.st_size > MAX_RECORD_BYTES:
                     continue
-                payload = path.read_bytes()
-                if len(payload) > MAX_RECORD_BYTES:
-                    continue
-                record = json.loads(payload)
-                if (
-                    isinstance(record, dict)
-                    and record.get("schema_version") in {1, 2}
-                    and f"{record.get('execution_id')}.json" == path.name
-                ):
+                record = _parse_execution_record_bytes(path.name, path.read_bytes())
+                if record is not None:
                     records.append(record)
             except (OSError, SecureFSError, ValueError, UnicodeError):
                 continue
@@ -104,11 +110,8 @@ def read_execution_records(
                     continue
                 with os.fdopen(fd, "rb", closefd=False) as stream:
                     payload = stream.read(MAX_RECORD_BYTES + 1)
-                if len(payload) > MAX_RECORD_BYTES:
-                    continue
-                record = json.loads(payload)
-                if (isinstance(record, dict) and record.get("schema_version") in {1, 2}
-                        and f"{record.get('execution_id')}.json" == name):
+                record = _parse_execution_record_bytes(name, payload)
+                if record is not None:
                     records.append(record)
             except (OSError, ValueError, UnicodeError):
                 continue

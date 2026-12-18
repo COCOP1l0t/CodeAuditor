@@ -247,3 +247,24 @@ def test_reviewed_cleanup_does_not_delete_artifact_source_worktree(
 
     assert report["targets"] == []
     assert (worktree / "source.c").is_file()
+
+
+def test_reviewed_cleanup_revalidate_fails_closed_on_corrupted_manifest(
+    tmp_path: Path,
+) -> None:
+    from code_auditor.review_cleanup import _revalidate_target
+
+    results = tmp_path / "results"
+    output = results / "project" / "audit-output-one"
+    artifact = _write_artifact(output, "H-01")
+    db = tmp_path / "audits.db"
+    _write_database(db, output, [("H-01", "reported", "reproduced")])
+
+    report = build_reviewed_cleanup_report(results, db_path=db)
+    assert len(report["targets"]) == 1
+
+    # Corrupt the retain manifest between planning and execution.
+    (artifact / "retain-manifest.json").write_text("{not-json", encoding="utf-8")
+
+    with pytest.raises(ReviewedCleanupError, match="invalid retain manifest"):
+        _revalidate_target(report["targets"][0], root=results.resolve(), db_path=db)

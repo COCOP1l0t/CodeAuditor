@@ -7,7 +7,8 @@ import shutil
 import sqlite3
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 
 from .db import DISCLOSURE_REVIEW_STATUSES
 from .retention import (
@@ -194,9 +195,11 @@ def _artifact_directories(output: Path) -> list[tuple[str, str, Path]]:
     artifacts: list[tuple[str, str, Path]] = []
     stage5 = output / "stage5-pocs"
     if stage5.is_dir() and not stage5.is_symlink():
-        for path in sorted(stage5.iterdir(), key=lambda item: item.name):
-            if path.is_dir() and not path.is_symlink():
-                artifacts.append((path.name.removesuffix("_fp"), "stage5", path))
+        artifacts.extend(
+            (path.name.removesuffix("_fp"), "stage5", path)
+            for path in sorted(stage5.iterdir(), key=lambda item: item.name)
+            if path.is_dir() and not path.is_symlink()
+        )
     stage6 = output / "stage6-disclosures"
     if stage6.is_dir() and not stage6.is_symlink():
         for vuln_dir in sorted(stage6.iterdir(), key=lambda item: item.name):
@@ -254,10 +257,11 @@ def _manifest_paths(artifact: Path) -> set[Path] | None:
 
 
 def _target_blockers(target: Path, protected_paths: set[Path]) -> list[dict[str, str]]:
-    blockers: list[dict[str, str]] = []
-    for protected in sorted(protected_paths, key=str):
-        if path_is_within(protected, target):
-            blockers.append({"type": "registered_or_retained_path", "path": str(protected)})
+    blockers: list[dict[str, str]] = [
+        {"type": "registered_or_retained_path", "path": str(protected)}
+        for protected in sorted(protected_paths, key=str)
+        if path_is_within(protected, target)
+    ]
     for current, dirs, files in os.walk(target, topdown=True, followlinks=False):
         current_path = Path(current)
         dirs[:] = [
@@ -265,14 +269,14 @@ def _target_blockers(target: Path, protected_paths: set[Path]) -> list[dict[str,
             for name in sorted(dirs)
             if not (current_path / name).is_symlink()
         ]
-        for name in sorted(files):
-            if name.lower() in _KEY_FILENAMES:
-                blockers.append(
-                    {
-                        "type": "key_filename",
-                        "path": str((current_path / name).resolve()),
-                    }
-                )
+        blockers.extend(
+            {
+                "type": "key_filename",
+                "path": str((current_path / name).resolve()),
+            }
+            for name in sorted(files)
+            if name.lower() in _KEY_FILENAMES
+        )
     return blockers
 
 
@@ -316,7 +320,7 @@ def build_reviewed_cleanup_report(
             for name in (".poc-worktree", "toolchain") if manifests_valid else ():
                 target = output / name
                 if target.is_dir() and not target.is_symlink():
-                    item = {
+                    item: dict[str, Any] = {
                         "path": str(target),
                         "scope": "shared-output",
                         "output": str(output),
@@ -446,7 +450,12 @@ def _revalidate_target(
                 f"review status changed for cleanup target: {item['path']}"
             )
         artifact = Path(item["artifact"])
-        protected_paths.update(_manifest_paths(artifact))
+        manifest_paths = _manifest_paths(artifact)
+        if manifest_paths is None:
+            raise ReviewedCleanupError(
+                f"invalid retain manifest for cleanup target: {artifact / RETAIN_MANIFEST_FILENAME}"
+            )
+        protected_paths.update(manifest_paths)
     elif item["scope"] == "shared-output":
         artifact_states = []
         for vuln_id, _kind, artifact in _artifact_directories(output):
@@ -459,7 +468,12 @@ def _revalidate_target(
                 f"shared output is no longer fully reviewed: {output}"
             )
         for _gate, _statuses, artifact in artifact_states:
-            protected_paths.update(_manifest_paths(artifact))
+            manifest_paths = _manifest_paths(artifact)
+            if manifest_paths is None:
+                raise ReviewedCleanupError(
+                    f"invalid retain manifest for cleanup target: {artifact / RETAIN_MANIFEST_FILENAME}"
+                )
+            protected_paths.update(manifest_paths)
     else:
         raise ReviewedCleanupError(f"unsupported cleanup scope: {item['scope']}")
     target = Path(item["path"])

@@ -81,7 +81,7 @@ def test_cvss_checks_markdown_and_same_line_score() -> None:
     vector = "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:H/A:H"
     text = f"- **CVSS v3.1:** `{vector}` — **8.1, High**"
     errors = report_score_errors(text)
-    assert errors and "7.5" in errors[0]
+    assert errors and errors[0].startswith("Line 1:") and "7.5" in errors[0]
     assert report_score_errors(text.replace("8.1", "7.5")) == []
 
 

@@ -9,7 +9,8 @@ import shutil
 import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 from uuid import uuid4
 
 from .config import DEFAULT_RETAIN_MAX_FILE_BYTES, DEFAULT_RETAIN_MAX_TOTAL_BYTES
@@ -154,13 +155,13 @@ def find_audit_output_dirs(results_root: Path) -> list[Path]:
             or project.name == "_merged-leftovers"
         ):
             continue
-        for candidate in sorted(project.iterdir(), key=lambda path: path.name):
-            if (
-                candidate.name.startswith("audit-output-")
-                and candidate.is_dir()
-                and not candidate.is_symlink()
-            ):
-                outputs.append(candidate.resolve())
+        outputs.extend(
+            candidate.resolve()
+            for candidate in sorted(project.iterdir(), key=lambda path: path.name)
+            if candidate.name.startswith("audit-output-")
+            and candidate.is_dir()
+            and not candidate.is_symlink()
+        )
     return outputs
 
 
@@ -359,16 +360,22 @@ def validate_retain_manifest_data(
         if not isinstance(entrypoint_data, dict):
             raise RetentionError("schema v2 entrypoint must be an object")
         entrypoint = _safe_relative_path(entrypoint_data.get("path"))
-        platform = entrypoint_data.get("platform")
-        interpreter = entrypoint_data.get("interpreter")
+        raw_platform = entrypoint_data.get("platform")
+        raw_interpreter = entrypoint_data.get("interpreter")
         raw_argv = entrypoint_data.get("argv", [])
         allowed = {
             ("linux", "sh"),
             ("linux", "bash"),
             ("windows", "powershell"),
         }
-        if (platform, interpreter) not in allowed:
+        if (
+            not isinstance(raw_platform, str)
+            or not isinstance(raw_interpreter, str)
+            or (raw_platform, raw_interpreter) not in allowed
+        ):
             raise RetentionError("unsupported entrypoint platform/interpreter")
+        platform = raw_platform
+        interpreter = raw_interpreter
         if (
             not isinstance(raw_argv, list)
             or len(raw_argv) > 32
@@ -498,11 +505,13 @@ def _copy_regular_file(source: Path, destination: Path) -> None:
             stat.S_IMODE(source_stat.st_mode),
         )
         try:
-            with os.fdopen(source_fd, "rb", closefd=False) as source_stream:
-                with os.fdopen(destination_fd, "wb", closefd=False) as destination_stream:
-                    shutil.copyfileobj(source_stream, destination_stream, length=1024 * 1024)
-                    destination_stream.flush()
-                    os.fsync(destination_fd)
+            with (
+                os.fdopen(source_fd, "rb", closefd=False) as source_stream,
+                os.fdopen(destination_fd, "wb", closefd=False) as destination_stream,
+            ):
+                shutil.copyfileobj(source_stream, destination_stream, length=1024 * 1024)
+                destination_stream.flush()
+                os.fsync(destination_fd)
         finally:
             os.close(destination_fd)
         os.chmod(destination, stat.S_IMODE(source_stat.st_mode))

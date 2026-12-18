@@ -178,7 +178,6 @@ def test_manifest_rejects_nonportable_support_file(tmp_path: Path) -> None:
 def test_manifest_accepts_bash_entrypoint(tmp_path: Path) -> None:
     source = tmp_path / "scratch"
     _write_retained_tree(source)
-    manifest_path = source / RETAIN_MANIFEST_FILENAME
     write_retain_manifest_v2(
         source,
         entrypoint="reproduce.sh",

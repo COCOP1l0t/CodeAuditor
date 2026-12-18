@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 
-_VALUES = {
+_VALUES: dict[str, dict[str, float]] = {
     "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2},
     "AC": {"L": 0.77, "H": 0.44},
     "PR": {"N": 0.85, "L": 0.62, "H": 0.27},
@@ -43,8 +43,7 @@ def _labelled_scores(text: str) -> list[float]:
 def _strip_markdown(text: str) -> str:
     """Remove presentation-only Markdown before extracting written scores."""
     text = re.sub(r"<[^>]+>", " ", text)
-    text = text.replace("`", "").replace("*", "").replace("_", "")
-    return text
+    return text.replace("`", "").replace("*", "").replace("_", "")
 
 
 def base_score(vector: str) -> float:
@@ -88,6 +87,20 @@ def severity(score: float) -> str:
     return "Critical"
 
 
+def _clean_cvss_text(text: str) -> str:
+    """Strip CVSS vectors and version markers before scanning for scores."""
+    cleaned = _VECTOR.sub("", text)
+    return re.sub(r"CVSS\s*(?:v|:)?\s*3\.[01]", "CVSS", cleaned, flags=re.I)
+
+
+def _bare_line_scores(line_text: str) -> list[float]:
+    return [
+        float(value)
+        for value in re.findall(r"(?<![\w.])([0-9]\.[0-9])(?![\w.])", line_text)
+        if value != "3.1"
+    ]
+
+
 def report_score_errors(text: str, *, require_vector: bool = False) -> list[str]:
     """Compare explicitly written scores and vectors, without rescoring impact."""
     errors: list[str] = []
@@ -113,51 +126,27 @@ def report_score_errors(text: str, *, require_vector: bool = False) -> list[str]
             paragraph = _strip_markdown(
                 text[previous + 2 if previous >= 0 else 0 : end]
             )
-        cleaned = _VECTOR.sub("", paragraph)
-        cleaned = re.sub(r"CVSS\s*(?:v|:)?\s*3\.[01]", "CVSS", cleaned, flags=re.I)
+        cleaned = _clean_cvss_text(paragraph)
         scores = _labelled_scores(cleaned)
         if not scores and start:
             previous = text.rfind("\n\n", 0, max(0, start - 2))
-            preceding = _strip_markdown(
-                text[previous + 2 if previous >= 0 else 0 : start]
-            )
-            preceding = _VECTOR.sub("", preceding)
-            preceding = re.sub(
-                r"CVSS\s*(?:v|:)?\s*3\.[01]", "CVSS", preceding, flags=re.I
+            preceding = _clean_cvss_text(
+                _strip_markdown(text[previous + 2 if previous >= 0 else 0 : start])
             )
             scores = _labelled_scores(preceding)
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        line_end = text.find("\n", match.end())
+        line_text = _clean_cvss_text(
+            _strip_markdown(
+                text[line_start : line_end if line_end >= 0 else len(text)]
+            )
+        )
+        line_scores = _bare_line_scores(line_text)
         if not scores and ("CVSS" in paragraph or "score" in paragraph.casefold()):
             # Some templates write `CVSS: <vector> — 8.1 High` without the
             # word "Score". Only inspect the vector's own line so unrelated
             # section numbers elsewhere are not mistaken for a CVSS score.
-            line_start = text.rfind("\n", 0, match.start()) + 1
-            line_end = text.find("\n", match.end())
-            line = _strip_markdown(
-                text[line_start : line_end if line_end >= 0 else len(text)]
-            )
-            line = _VECTOR.sub("", line)
-            line = re.sub(
-                r"CVSS\s*(?:v|:)?\s*3\.[01]", "CVSS", line, flags=re.I
-            )
-            scores = [
-                float(value)
-                for value in re.findall(r"(?<![\w.])([0-9]\.[0-9])(?![\w.])", line)
-                if value != "3.1"
-            ]
-        line_start = text.rfind("\n", 0, match.start()) + 1
-        line_end = text.find("\n", match.end())
-        line_text = _strip_markdown(
-            text[line_start : line_end if line_end >= 0 else len(text)]
-        )
-        line_text = _VECTOR.sub("", line_text)
-        line_text = re.sub(
-            r"CVSS\s*(?:v|:)?\s*3\.[01]", "CVSS", line_text, flags=re.I
-        )
-        line_scores = [
-            float(value)
-            for value in re.findall(r"(?<![\w.])([0-9]\.[0-9])(?![\w.])", line_text)
-            if value != "3.1"
-        ]
+            scores = line_scores
         if scores and calculated not in scores and calculated not in line_scores:
             # A report may intentionally pair the uncapped base vector with a
             # project severity cap or a temporal/contextual score. The range

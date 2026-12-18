@@ -1,4 +1,4 @@
-"""Shared run-state constants used by database mixins and callers."""
+"""Shared run-state and disclosure constants used by database mixins and callers."""
 
 RUN_RUNNING = "running"
 RUN_DONE = "done"
@@ -19,3 +19,18 @@ RUN_STATUSES = frozenset(
         RUN_SUPERSEDED,
     }
 )
+
+_POC_BACKFILL_OUTPUT_SUFFIX = "-poc-backfill"
+_POC_BACKFILL_OUTPUT_LIKE = f"%{_POC_BACKFILL_OUTPUT_SUFFIX}"
+DISCLOSURE_REVIEW_STATUSES = {
+    "unreviewed",
+    "reported",
+    "confirmed",
+    "rejected",
+    "duplicated",
+    "triage",
+    "bug",
+    "slop",
+}
+DISCLOSURE_TRASH_RETENTION_DAYS = 30
+DISCLOSURE_TRASH_RETENTION_SECONDS = DISCLOSURE_TRASH_RETENTION_DAYS * 86400

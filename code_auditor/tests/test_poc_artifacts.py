@@ -58,6 +58,8 @@ def test_resolve_rejects_escape_and_bad_shapes(tmp_path: Path) -> None:
     assert resolve_stage5_report_path(str(output_dir), "stage5-pocs/../H-01/report.md") is None
     assert resolve_stage5_report_path(str(output_dir), "") is None
     assert resolve_stage5_report_path(str(output_dir), "stage5-pocs/H-01/report.md\x00") is None
+    nested = _write_report(output_dir / "nested", "H-01")
+    assert resolve_stage5_report_path(str(output_dir), str(nested)) is None
 
 
 def test_resolve_rejects_missing_file(tmp_path: Path) -> None:

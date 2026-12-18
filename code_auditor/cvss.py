@@ -87,16 +87,20 @@ def severity(score: float) -> str:
     return "Critical"
 
 
+_CVSS_VERSION_RE = re.compile(r"CVSS\s*(?:v|:)?\s*3\.[01]", re.IGNORECASE)
+_BARE_SCORE_RE = re.compile(r"(?<![\w.])([0-9]\.[0-9])(?![\w.])")
+
+
 def _clean_cvss_text(text: str) -> str:
     """Strip CVSS vectors and version markers before scanning for scores."""
     cleaned = _VECTOR.sub("", text)
-    return re.sub(r"CVSS\s*(?:v|:)?\s*3\.[01]", "CVSS", cleaned, flags=re.I)
+    return _CVSS_VERSION_RE.sub("CVSS", cleaned)
 
 
 def _bare_line_scores(line_text: str) -> list[float]:
     return [
         float(value)
-        for value in re.findall(r"(?<![\w.])([0-9]\.[0-9])(?![\w.])", line_text)
+        for value in _BARE_SCORE_RE.findall(line_text)
         if value != "3.1"
     ]
 

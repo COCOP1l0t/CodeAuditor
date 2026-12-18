@@ -73,3 +73,46 @@ def test_manifest_v2_rejects_content_mutation(tmp_path: Path) -> None:
                 ],
             },
         )
+
+
+def test_manifest_rejects_bool_version_and_casefold_collision(tmp_path: Path) -> None:
+    script = tmp_path / "reproduce.ps1"
+    script.write_text("Write-Output 'ok'\n", encoding="utf-8")
+    digest = hashlib.sha256(script.read_bytes()).hexdigest()
+    size = script.stat().st_size
+
+    with pytest.raises(RetentionError, match="schema_version"):
+        validate_retain_manifest_data(
+            tmp_path,
+            {"schema_version": True, "entrypoint": "reproduce.sh", "files": []},
+        )
+
+    other = tmp_path / "Reproduce.ps1"
+    if not other.exists():
+        other.write_text("Write-Output 'dup'\n", encoding="utf-8")
+        with pytest.raises(RetentionError, match="case-insensitive"):
+            validate_retain_manifest_data(
+                tmp_path,
+                {
+                    "schema_version": 2,
+                    "entrypoint": {
+                        "path": "reproduce.ps1",
+                        "platform": "windows",
+                        "interpreter": "powershell",
+                    },
+                    "files": [
+                        {
+                            "path": "reproduce.ps1",
+                            "role": "entrypoint",
+                            "size": size,
+                            "sha256": digest,
+                        },
+                        {
+                            "path": "Reproduce.ps1",
+                            "role": "support",
+                            "size": other.stat().st_size,
+                            "sha256": hashlib.sha256(other.read_bytes()).hexdigest(),
+                        },
+                    ],
+                },
+            )

@@ -82,7 +82,10 @@ def resolve_stage5_report_path(
     if not path_is_within(resolved, root):
         return None
     report = Path(resolved)
-    if report.name != "report.md" or report.parent.parent.name != STAGE5_POCS_DIRNAME:
+    if (
+        report.name != "report.md"
+        or report.parent.parent != Path(root) / STAGE5_POCS_DIRNAME
+    ):
         return None
     if (
         stage5_vuln_id(
@@ -136,48 +139,21 @@ def _optional_text(
         errors.append(f"{field} must not exceed {max_length} characters")
 
 
-def validate_trigger_graph_data(
-    data: Any,
-    *,
-    expected_finding_id: str | None = None,
-) -> list[str]:
-    """Validate the bounded JSON schema used by the interactive Web graph."""
-    errors: list[str] = []
-    if not isinstance(data, dict):
-        return ["trigger graph must be a JSON object"]
+_MAX_NODE_PARAMETERS = 32
 
-    if (
-        not isinstance(data.get("schema_version"), int)
-        or isinstance(data.get("schema_version"), bool)
-        or data.get("schema_version") != TRIGGER_GRAPH_SCHEMA_VERSION
-    ):
-        errors.append(
-            f"schema_version must be {TRIGGER_GRAPH_SCHEMA_VERSION}"
-        )
-    finding_id = _required_text(
-        data.get("finding_id"), "finding_id", errors, max_length=64
-    )
-    if expected_finding_id and finding_id and finding_id != expected_finding_id:
-        errors.append(
-            f"finding_id must match the Stage 5 vulnerability ID {expected_finding_id}"
-        )
-    _required_text(data.get("title"), "title", errors, max_length=512)
-    _required_text(data.get("trigger"), "trigger", errors, max_length=4096)
-    _required_text(
-        data.get("evidence_basis"),
-        "evidence_basis",
-        errors,
-        max_length=4096,
-    )
 
-    nodes = data.get("nodes")
-    if not isinstance(nodes, list) or not nodes:
+def _validate_trigger_nodes(
+    raw_nodes: Any, errors: list[str]
+) -> tuple[bool, set[str], set[str], set[str]]:
+    if not isinstance(raw_nodes, list) or not raw_nodes:
         errors.append("nodes must be a non-empty array")
-        nodes = []
-    elif len(nodes) > MAX_TRIGGER_GRAPH_NODES:
+        return False, set(), set(), set()
+    nodes = raw_nodes
+    if len(nodes) > MAX_TRIGGER_GRAPH_NODES:
         errors.append(
             f"nodes must contain at most {MAX_TRIGGER_GRAPH_NODES} entries"
         )
+        nodes = nodes[:MAX_TRIGGER_GRAPH_NODES]
 
     node_ids: set[str] = set()
     source_ids: set[str] = set()
@@ -229,8 +205,11 @@ def validate_trigger_graph_data(
         if not isinstance(parameters, list):
             errors.append(f"{prefix}.key_parameters must be an array")
             continue
-        if len(parameters) > 32:
-            errors.append(f"{prefix}.key_parameters must contain at most 32 entries")
+        if len(parameters) > _MAX_NODE_PARAMETERS:
+            errors.append(
+                f"{prefix}.key_parameters must contain at most {_MAX_NODE_PARAMETERS} entries"
+            )
+            parameters = parameters[:_MAX_NODE_PARAMETERS]
         for parameter_index, parameter in enumerate(parameters):
             parameter_prefix = f"{prefix}.key_parameters[{parameter_index}]"
             if not isinstance(parameter, dict):
@@ -249,15 +228,21 @@ def validate_trigger_graph_data(
                     errors,
                     max_length=2048,
                 )
+    return True, node_ids, source_ids, sink_ids
 
-    edges = data.get("edges")
-    if not isinstance(edges, list):
+
+def _validate_trigger_edges(
+    raw_edges: Any, node_ids: set[str], errors: list[str]
+) -> dict[str, set[str]]:
+    if not isinstance(raw_edges, list):
         errors.append("edges must be an array")
-        edges = []
-    elif len(edges) > MAX_TRIGGER_GRAPH_EDGES:
+        return {node_id: set() for node_id in node_ids}
+    edges = raw_edges
+    if len(edges) > MAX_TRIGGER_GRAPH_EDGES:
         errors.append(
             f"edges must contain at most {MAX_TRIGGER_GRAPH_EDGES} entries"
         )
+        edges = edges[:MAX_TRIGGER_GRAPH_EDGES]
 
     adjacency: dict[str, set[str]] = {node_id: set() for node_id in node_ids}
     for index, edge in enumerate(edges):
@@ -290,22 +275,72 @@ def validate_trigger_graph_data(
             edge["attacker_controlled"], bool
         ):
             errors.append(f"{prefix}.attacker_controlled must be a boolean")
+    return adjacency
 
-    if nodes and not source_ids:
+
+def _has_source_to_sink_path(
+    source_ids: set[str], sink_ids: set[str], adjacency: dict[str, set[str]]
+) -> bool:
+    reachable = set(source_ids)
+    pending = list(source_ids)
+    while pending:
+        current = pending.pop()
+        if current in sink_ids:
+            return True
+        for target in adjacency.get(current, set()):
+            if target not in reachable:
+                reachable.add(target)
+                pending.append(target)
+    return bool(reachable.intersection(sink_ids))
+
+
+def validate_trigger_graph_data(
+    data: Any,
+    *,
+    expected_finding_id: str | None = None,
+) -> list[str]:
+    """Validate the bounded JSON schema used by the interactive Web graph."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["trigger graph must be a JSON object"]
+
+    if (
+        not isinstance(data.get("schema_version"), int)
+        or isinstance(data.get("schema_version"), bool)
+        or data.get("schema_version") != TRIGGER_GRAPH_SCHEMA_VERSION
+    ):
+        errors.append(
+            f"schema_version must be {TRIGGER_GRAPH_SCHEMA_VERSION}"
+        )
+    finding_id = _required_text(
+        data.get("finding_id"), "finding_id", errors, max_length=64
+    )
+    if expected_finding_id and finding_id and finding_id != expected_finding_id:
+        errors.append(
+            f"finding_id must match the Stage 5 vulnerability ID {expected_finding_id}"
+        )
+    _required_text(data.get("title"), "title", errors, max_length=512)
+    _required_text(data.get("trigger"), "trigger", errors, max_length=4096)
+    _required_text(
+        data.get("evidence_basis"),
+        "evidence_basis",
+        errors,
+        max_length=4096,
+    )
+
+    has_nodes, node_ids, source_ids, sink_ids = _validate_trigger_nodes(
+        data.get("nodes"), errors
+    )
+    adjacency = _validate_trigger_edges(data.get("edges"), node_ids, errors)
+
+    if has_nodes and not source_ids:
         errors.append("at least one trigger/source node is required")
-    if nodes and not sink_ids:
+    if has_nodes and not sink_ids:
         errors.append("at least one sink node is required")
-    if source_ids and sink_ids:
-        reachable = set(source_ids)
-        pending = list(source_ids)
-        while pending:
-            current = pending.pop()
-            for target in adjacency.get(current, set()):
-                if target not in reachable:
-                    reachable.add(target)
-                    pending.append(target)
-        if not reachable.intersection(sink_ids):
-            errors.append("the graph must contain a path from a trigger/source to a sink")
+    if source_ids and sink_ids and not _has_source_to_sink_path(
+        source_ids, sink_ids, adjacency
+    ):
+        errors.append("the graph must contain a path from a trigger/source to a sink")
     return errors
 
 

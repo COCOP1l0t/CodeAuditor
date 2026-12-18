@@ -141,7 +141,8 @@ def allocated_tree_bytes(root: Path) -> int:
             if inode in seen:
                 continue
             seen.add(inode)
-            total += int(getattr(file_stat, "st_blocks", 0)) * 512
+            st_blocks = getattr(file_stat, "st_blocks", None)
+            total += int(st_blocks) * 512 if st_blocks is not None else int(file_stat.st_size)
     return total
 
 
@@ -230,14 +231,14 @@ def _regular_file_stat(root: Path, relative_path: str) -> os.stat_result:
     return file_stat
 
 
-def _validate_portable_text(root: Path, relative_path: str, role: str) -> None:
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _validate_portable_text_bytes(
+    content: bytes, relative_path: str, role: str
+) -> None:
     if role not in _PORTABLE_TEXT_ROLES and role not in _SCAN_IF_TEXT_ROLES:
         return
-    path = root / relative_path
-    try:
-        content = path.read_bytes()
-    except OSError as exc:
-        raise RetentionError(f"cannot read retained text file {relative_path}: {exc}") from exc
     if b"\0" in content:
         if role in _PORTABLE_TEXT_ROLES:
             raise RetentionError(f"retained {role} must be a text file: {relative_path}")
@@ -261,6 +262,44 @@ def _validate_portable_text(root: Path, relative_path: str, role: str) -> None:
             )
 
 
+def _hash_retained_file(
+    root: Path,
+    relative_path: str,
+    *,
+    role: str = "",
+    capture_prefix: bool = False,
+) -> tuple[str, int, bytes]:
+    """Stream-hash one regular retained file without following symlinks.
+
+    When ``role`` requires text inspection, validates UTF-8 and forbidden path
+    markers from the same single read instead of reading the file multiple times.
+    """
+    path = root.joinpath(*PurePosixPath(relative_path).parts)
+    needs_text_check = role in _PORTABLE_TEXT_ROLES or role in _SCAN_IF_TEXT_ROLES
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise RetentionError(f"cannot read retained file {relative_path}: {exc}") from exc
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            if needs_text_check:
+                content = stream.read()
+                _validate_portable_text_bytes(content, relative_path, role)
+                prefix = content[:256] if capture_prefix else b""
+                return hashlib.sha256(content).hexdigest(), len(content), prefix
+            hasher = hashlib.sha256()
+            size = 0
+            prefix = b""
+            while chunk := stream.read(65536):
+                if capture_prefix and len(prefix) < 256:
+                    prefix += chunk[: 256 - len(prefix)]
+                hasher.update(chunk)
+                size += len(chunk)
+            return hasher.hexdigest(), size, prefix
+    except OSError as exc:
+        raise RetentionError(f"cannot read retained file {relative_path}: {exc}") from exc
+
+
 def write_retain_manifest_v2(
     artifact_dir: str | os.PathLike[str],
     *,
@@ -282,14 +321,14 @@ def write_retain_manifest_v2(
         if folded in seen_casefolded:
             raise RetentionError(f"case-insensitive retained path collision: {relative_path}")
         seen_casefolded.add(folded)
-        require_regular_file(root / relative_path)
-        content = (root / relative_path).read_bytes()
+        _regular_file_stat(root, relative_path)
+        digest, size, _ = _hash_retained_file(root, relative_path)
         entries.append(
             {
                 "path": relative_path,
                 "role": role,
-                "size": len(content),
-                "sha256": hashlib.sha256(content).hexdigest(),
+                "size": size,
+                "sha256": digest,
             }
         )
     data = {
@@ -330,26 +369,9 @@ def load_retain_manifest(
     )
 
 
-def validate_retain_manifest_data(
-    artifact_dir: str | os.PathLike[str],
-    data: dict[str, Any],
-    *,
-    required_paths: Iterable[str] = (),
-    max_file_bytes: int = DEFAULT_RETAIN_MAX_FILE_BYTES,
-    max_total_bytes: int = DEFAULT_RETAIN_MAX_TOTAL_BYTES,
-) -> RetainManifest:
-    """Validate proposed manifest data before it is committed to disk."""
-    root = Path(artifact_dir)
-    if not root.is_dir() or root.is_symlink():
-        raise RetentionError(f"artifact directory is missing or unsafe: {root}")
-    if not isinstance(data, dict):
-        raise RetentionError(f"{RETAIN_MANIFEST_FILENAME} must contain a JSON object")
-    schema_version = data.get("schema_version")
-    if schema_version not in SUPPORTED_RETAIN_MANIFEST_VERSIONS:
-        raise RetentionError(
-            "schema_version must be one of: "
-            + ", ".join(str(v) for v in sorted(SUPPORTED_RETAIN_MANIFEST_VERSIONS))
-        )
+def _parse_manifest_entrypoint(
+    data: dict[str, Any], schema_version: int
+) -> tuple[str, str, str, tuple[str, ...]]:
     if schema_version == 1:
         entrypoint = _safe_relative_path(data.get("entrypoint"))
         platform = "linux"
@@ -389,6 +411,106 @@ def validate_retain_manifest_data(
     expected_entrypoint = "reproduce.ps1" if platform == "windows" else "reproduce.sh"
     if entrypoint != expected_entrypoint:
         raise RetentionError(f"entrypoint must be {expected_entrypoint}")
+    return entrypoint, platform, interpreter, argv
+
+
+def _validate_manifest_entry(
+    root: Path,
+    entry: Any,
+    index: int,
+    *,
+    schema_version: int,
+    entrypoint: str,
+    max_file_bytes: int,
+    seen: set[str],
+    seen_casefolded: set[str],
+) -> tuple[RetainedFile, os.stat_result, bytes]:
+    if not isinstance(entry, dict):
+        raise RetentionError(f"files[{index}] must be an object")
+    relative_path = _safe_relative_path(entry.get("path"))
+    role = entry.get("role")
+    if role not in ALLOWED_RETAIN_ROLES:
+        raise RetentionError(
+            f"files[{index}].role must be one of: "
+            + ", ".join(sorted(ALLOWED_RETAIN_ROLES))
+        )
+    if relative_path == RETAIN_MANIFEST_FILENAME:
+        raise RetentionError(
+            f"{RETAIN_MANIFEST_FILENAME} is retained automatically and must not be listed"
+        )
+    if relative_path in seen:
+        raise RetentionError(f"duplicate retained file path: {relative_path}")
+    folded = relative_path.casefold()
+    if folded in seen_casefolded:
+        raise RetentionError(f"case-insensitive retained path collision: {relative_path}")
+    seen.add(relative_path)
+    seen_casefolded.add(folded)
+
+    file_stat = _regular_file_stat(root, relative_path)
+    if file_stat.st_size > max_file_bytes:
+        raise RetentionError(
+            f"retained file exceeds {max_file_bytes} bytes: {relative_path}"
+        )
+    digest, _actual_size, prefix = _hash_retained_file(
+        root,
+        relative_path,
+        role=str(role),
+        capture_prefix=(relative_path == entrypoint),
+    )
+    if schema_version == 2:
+        declared_size = entry.get("size")
+        declared_digest = entry.get("sha256")
+        if (
+            not isinstance(declared_size, int)
+            or isinstance(declared_size, bool)
+            or declared_size != file_stat.st_size
+        ):
+            raise RetentionError(f"retained file size mismatch: {relative_path}")
+        if (
+            not isinstance(declared_digest, str)
+            or not _SHA256_HEX_RE.fullmatch(declared_digest)
+            or declared_digest != digest
+        ):
+            raise RetentionError(f"retained file SHA-256 mismatch: {relative_path}")
+    return (
+        RetainedFile(
+            path=relative_path,
+            role=str(role),
+            size=file_stat.st_size,
+            sha256=digest,
+        ),
+        file_stat,
+        prefix,
+    )
+
+
+def validate_retain_manifest_data(
+    artifact_dir: str | os.PathLike[str],
+    data: dict[str, Any],
+    *,
+    required_paths: Iterable[str] = (),
+    max_file_bytes: int = DEFAULT_RETAIN_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_RETAIN_MAX_TOTAL_BYTES,
+) -> RetainManifest:
+    """Validate proposed manifest data before it is committed to disk."""
+    root = Path(artifact_dir)
+    if not root.is_dir() or root.is_symlink():
+        raise RetentionError(f"artifact directory is missing or unsafe: {root}")
+    if not isinstance(data, dict):
+        raise RetentionError(f"{RETAIN_MANIFEST_FILENAME} must contain a JSON object")
+    schema_version = data.get("schema_version")
+    if (
+        not isinstance(schema_version, int)
+        or isinstance(schema_version, bool)
+        or schema_version not in SUPPORTED_RETAIN_MANIFEST_VERSIONS
+    ):
+        raise RetentionError(
+            "schema_version must be one of: "
+            + ", ".join(str(v) for v in sorted(SUPPORTED_RETAIN_MANIFEST_VERSIONS))
+        )
+    entrypoint, platform, interpreter, argv = _parse_manifest_entrypoint(
+        data, schema_version
+    )
 
     entries = data.get("files")
     if not isinstance(entries, list) or not entries:
@@ -398,78 +520,40 @@ def validate_retain_manifest_data(
 
     retained: list[RetainedFile] = []
     seen: set[str] = set()
+    seen_casefolded: set[str] = set()
     total_bytes = 0
     entrypoint_role = ""
+    entrypoint_stat: os.stat_result | None = None
+    entrypoint_prefix = b""
     for index, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            raise RetentionError(f"files[{index}] must be an object")
-        relative_path = _safe_relative_path(entry.get("path"))
-        role = entry.get("role")
-        if role not in ALLOWED_RETAIN_ROLES:
-            raise RetentionError(
-                f"files[{index}].role must be one of: "
-                + ", ".join(sorted(ALLOWED_RETAIN_ROLES))
-            )
-        if relative_path == RETAIN_MANIFEST_FILENAME:
-            raise RetentionError(
-                f"{RETAIN_MANIFEST_FILENAME} is retained automatically and must not be listed"
-            )
-        if relative_path in seen:
-            raise RetentionError(f"duplicate retained file path: {relative_path}")
-        seen.add(relative_path)
-        if relative_path == entrypoint:
-            entrypoint_role = str(role)
-
-        file_stat = _regular_file_stat(root, relative_path)
-        if file_stat.st_size > max_file_bytes:
-            raise RetentionError(
-                f"retained file exceeds {max_file_bytes} bytes: {relative_path}"
-            )
-        total_bytes += file_stat.st_size
+        item, file_stat, prefix = _validate_manifest_entry(
+            root,
+            entry,
+            index,
+            schema_version=schema_version,
+            entrypoint=entrypoint,
+            max_file_bytes=max_file_bytes,
+            seen=seen,
+            seen_casefolded=seen_casefolded,
+        )
+        total_bytes += item.size
         if total_bytes > max_total_bytes:
             raise RetentionError(
                 f"retained files exceed the {max_total_bytes}-byte total limit"
             )
-        digest = hashlib.sha256((root / relative_path).read_bytes()).hexdigest()
-        if schema_version == 2:
-            declared_size = entry.get("size")
-            declared_digest = entry.get("sha256")
-            if declared_size != file_stat.st_size:
-                raise RetentionError(
-                    f"retained file size mismatch: {relative_path}"
-                )
-            if (
-                not isinstance(declared_digest, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", declared_digest)
-                or declared_digest != digest
-            ):
-                raise RetentionError(
-                    f"retained file SHA-256 mismatch: {relative_path}"
-                )
-        retained.append(
-            RetainedFile(
-                path=relative_path,
-                role=str(role),
-                size=file_stat.st_size,
-                sha256=digest,
-            )
-        )
-        _validate_portable_text(root, relative_path, str(role))
+        if item.path == entrypoint:
+            entrypoint_role = item.role
+            entrypoint_stat = file_stat
+            entrypoint_prefix = prefix
+        retained.append(item)
 
-    if entrypoint not in seen or entrypoint_role != "entrypoint":
+    if entrypoint not in seen or entrypoint_role != "entrypoint" or entrypoint_stat is None:
         raise RetentionError(
             f"{entrypoint} must be listed exactly once with role entrypoint"
         )
-    entrypoint_path = root / entrypoint
     if platform == "linux":
-        try:
-            with entrypoint_path.open("rb") as entrypoint_stream:
-                first_line = entrypoint_stream.readline(256)
-        except OSError as exc:
-            raise RetentionError(f"cannot read {entrypoint}: {exc}") from exc
-        if not first_line.startswith(b"#!"):
+        if not entrypoint_prefix.startswith(b"#!"):
             raise RetentionError(f"{entrypoint} must start with a shebang")
-        entrypoint_stat = _regular_file_stat(root, entrypoint)
         if os.name != "nt" and not entrypoint_stat.st_mode & stat.S_IXUSR:
             raise RetentionError(f"{entrypoint} must be executable by its owner")
 

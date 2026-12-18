@@ -92,6 +92,122 @@ INTERRUPTED_AUDIT_ERROR = (
     "state. Resume this run from History."
 )
 _MAX_REFERENCE_FILES = 4096
+_COMMIT_HEX_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+
+
+def _resolve_effective_model(
+    backend: str, provider_mode: ProviderMode, model: str | None
+) -> str | None:
+    """Resolve the effective model id for a Web job configuration."""
+    if backend == "claude" and provider_mode == "local":
+        return local_claude_model() or model
+    return model
+
+
+def _validated_disclosure_repo_url(
+    candidate: dict[str, Any], *, missing_message: str
+) -> str:
+    """Extract and validate a Disclosure's remote repository URL."""
+    repo_url = str(candidate.get("repo_url") or "")
+    if not repo_url:
+        raise JobValidationError(missing_message)
+    try:
+        # The URL comes from editable Disclosure metadata, so apply the same
+        # remote restrictions as a new audit before the server clones from it
+        # (blocks internal-address SSRF and local file:// transports).
+        validate_remote_repo_url(repo_url)
+    except RepoError as exc:
+        raise JobValidationError(
+            f"The selected Disclosure repository URL is not allowed: {exc}"
+        ) from exc
+    return repo_url
+
+
+def _validate_recorded_parallelism(run: dict[str, Any]) -> tuple[int, int]:
+    """Validate recorded ``max_parallel`` and ``target_au_count`` values."""
+    max_parallel = run.get("max_parallel")
+    target_au_count = run.get("target_au_count")
+    if (
+        not isinstance(max_parallel, int)
+        or isinstance(max_parallel, bool)
+        or not 1 <= max_parallel <= 16
+    ):
+        raise JobValidationError("The recorded max_parallel value is invalid.")
+    if (
+        not isinstance(target_au_count, int)
+        or isinstance(target_au_count, bool)
+        or (target_au_count != -1 and target_au_count < 1)
+    ):
+        raise JobValidationError(
+            "The recorded target analysis-unit count is invalid."
+        )
+    return max_parallel, target_au_count
+
+
+def _known_disclosures_excluding_output(
+    store: AuditStore, output_dir: str
+) -> tuple[dict[str, Any], ...]:
+    """Return disclosure dedupe records not owned by ``output_dir``."""
+    current_output = os.path.realpath(output_dir)
+    retained: list[dict[str, Any]] = []
+    for entry in store.disclosure_dedupe_index():
+        belongs_to_current = False
+        try:
+            links = json.loads(str(entry.get("artifact_links") or "[]"))
+        except (TypeError, ValueError):
+            links = []
+        if isinstance(links, list):
+            for link in links:
+                if not isinstance(link, dict):
+                    continue
+                path = link.get("path")
+                if isinstance(path, str) and path:
+                    try:
+                        belongs_to_current = path_is_within(
+                            os.path.realpath(path), current_output
+                        )
+                    except (OSError, ValueError):
+                        belongs_to_current = False
+                if belongs_to_current:
+                    break
+        if not belongs_to_current:
+            retained.append(entry)
+    return tuple(retained)
+
+
+def _restore_prior_run_accounting(
+    config: AuditConfig, run: dict[str, Any], recorded_backend: str
+) -> None:
+    """Seed backend/model/usage collectors from a resumed run's prior session."""
+    try:
+        prior_backends = json.loads(str(run.get("backends_used") or "[]"))
+    except ValueError:
+        prior_backends = []
+    if not isinstance(prior_backends, list) or not prior_backends:
+        prior_backends = [recorded_backend] if recorded_backend else []
+    for prior_backend in prior_backends:
+        backend_name = str(prior_backend)
+        if (
+            backend_name in {"claude", "codex"}
+            and backend_name not in config.backends_used
+        ):
+            config.backends_used.append(backend_name)
+    try:
+        prior_models = json.loads(str(run.get("models_used") or "[]"))
+    except ValueError:
+        prior_models = []
+    if isinstance(prior_models, list):
+        config.models_used.extend(str(m) for m in prior_models)
+    try:
+        prior_usage = json.loads(str(run.get("usage_stats") or "{}"))
+    except ValueError:
+        prior_usage = {}
+    if isinstance(prior_usage, dict):
+        for key, value in prior_usage.items():
+            try:
+                config.usage_stats[str(key)] = float(value)
+            except (TypeError, ValueError):
+                continue
 
 
 class JobConflictError(Exception):
@@ -240,7 +356,7 @@ async def _run_git_command(
             if getattr(exc, "args", ()) and exc.args[0] == 87:
                 pass
             else:
-                process_job.close()
+                await _terminate_resume_git_process(proc, process_job)
                 raise
     except OSError as exc:
         process_job.close()
@@ -683,6 +799,28 @@ class AuditJob:
 
     # ── state reconciliation ──────────────────────────────────────────────
 
+    def _finalize_interrupted(self, *, publish_event: bool = True) -> None:
+        self.state = STATE_CANCELLED
+        self.error = self.error or INTERRUPTED_AUDIT_ERROR
+        self.ended_at = time.time()
+        self._stop_duration_clock(self.ended_at)
+        if self.store is not None:
+            if self.run_id is not None:
+                self.store.cancel_running_run(
+                    self.run_id,
+                    self.error,
+                    ended_at=self.ended_at,
+                )
+            elif self.kind == JOB_REPRODUCTION and self.job_key:
+                self.store.finish_reproduction(
+                    self.job_key,
+                    state=STATE_CANCELLED,
+                    ended_at=self.ended_at,
+                    error=self.error,
+                )
+        if publish_event:
+            self.publish_job_event()
+
     def reconcile(self) -> bool:
         """Release a busy state whose asyncio task has disappeared."""
         if self.state not in BUSY_STATES:
@@ -690,17 +828,7 @@ class AuditJob:
             return False
         if self.task is not None and not self.task.done():
             return False
-        self.state = STATE_CANCELLED
-        self.error = self.error or INTERRUPTED_AUDIT_ERROR
-        self.ended_at = time.time()
-        self._stop_duration_clock(self.ended_at)
-        if self.store is not None and self.run_id is not None:
-            self.store.cancel_running_run(
-                self.run_id,
-                self.error,
-                ended_at=self.ended_at,
-            )
-        self.publish_job_event()
+        self._finalize_interrupted(publish_event=True)
         logger.warning("Released an interrupted %s scheduler task.", self.kind or "job")
         return True
 
@@ -716,15 +844,7 @@ class AuditJob:
             task.cancel()
         done, _ = await asyncio.wait({task}, timeout=SHUTDOWN_TASK_TIMEOUT_SECONDS)
         if not done:
-            self.state = STATE_CANCELLED
-            self.ended_at = time.time()
-            self._stop_duration_clock(self.ended_at)
-            if self.store is not None and self.run_id is not None:
-                self.store.cancel_running_run(
-                    self.run_id,
-                    self.error,
-                    ended_at=self.ended_at,
-                )
+            self._finalize_interrupted(publish_event=True)
             logger.error(
                 "Audit task did not stop within %.0f seconds; persisted it as cancelled.",
                 SHUTDOWN_TASK_TIMEOUT_SECONDS,
@@ -792,11 +912,7 @@ class AuditJob:
         if self.state not in BUSY_STATES:
             return False
 
-        effective_model = (
-            local_claude_model() or model
-            if backend == "claude" and provider_mode == "local"
-            else model
-        )
+        effective_model = _resolve_effective_model(backend, provider_mode, model)
         targets = [
             target for target in (self.config, self.start_params) if target is not None
         ]
@@ -930,9 +1046,9 @@ class AuditJob:
         ``~/.claude/settings.json`` so the stored ``run.model`` reflects the
         model agents will actually use, not the web settings fallback.
         """
-        if params.backend == "claude" and params.provider_mode == "local":
-            return local_claude_model() or params.model
-        return params.model
+        return _resolve_effective_model(
+            params.backend, params.provider_mode, params.model
+        )
 
     def _create_run_row(self, config: AuditConfig) -> None:
         if self.store is None:
@@ -1154,21 +1270,12 @@ class AuditJob:
         trajectory_root = None
         try:
             if not _is_git_checkout(source_repo):
-                repo_url = str(candidate.get("repo_url") or "")
-                if not repo_url:
-                    raise JobValidationError(
+                repo_url = _validated_disclosure_repo_url(
+                    candidate,
+                    missing_message=(
                         "The selected Disclosure has no available Git repository."
-                    )
-                try:
-                    # The URL comes from editable Disclosure metadata, so apply
-                    # the same remote restrictions as a new audit before the
-                    # server clones from it (blocks internal-address SSRF and
-                    # local file:// transports).
-                    validate_remote_repo_url(repo_url)
-                except RepoError as exc:
-                    raise JobValidationError(
-                        f"The selected Disclosure repository URL is not allowed: {exc}"
-                    ) from exc
+                    ),
+                )
                 source_repo = await ensure_repo(repo_url, params.repos_dir)
                 self.target_path = os.path.realpath(source_repo)
             self.reporter.begin_stage(0, "Fetching and pinning remote HEAD")
@@ -1220,7 +1327,9 @@ class AuditJob:
                 resume=False,
                 log_level=params.log_level,
                 backend=params.backend,  # type: ignore[arg-type]
-                model=params.model,
+                model=_resolve_effective_model(
+                    params.backend, params.provider_mode, params.model
+                ),
                 provider_mode=params.provider_mode,
                 provider_base_url=params.provider_base_url,
                 provider_api_key=params.provider_api_key,
@@ -1234,7 +1343,8 @@ class AuditJob:
             )
             trajectory_config = config
             if config.reproduction_reference_dir:
-                config.reproduction_reference_dir = _snapshot_reproduction_reference(
+                config.reproduction_reference_dir = await asyncio.to_thread(
+                    _snapshot_reproduction_reference,
                     config.reproduction_reference_dir,
                     os.path.join(reproduction_root, "input", "previous-disclosure"),
                     max_file_bytes=config.retain_max_file_bytes,
@@ -1376,8 +1486,10 @@ class AuditJob:
                     logger.exception(
                         "Failed to persist reproduction result %s.", self.job_key
                     )
-            await _remove_reproduction_worktree(source_repo, worktree)
-            self.publish_job_event()
+            try:
+                await _remove_reproduction_worktree(source_repo, worktree)
+            finally:
+                self.publish_job_event()
 
 
 async def _stash_resume_leftovers(target: str, run_id: int) -> None:
@@ -1590,16 +1702,87 @@ class AuditJobManager:
         self._check_start_allowed(target_path)
         self._check_history_write_headroom()
         job.target_path = target_path
-        job._set_config(config)
         job.start_params = params
         job.state = STATE_RUNNING
         job._create_run_row(config)
         job.job_key = (
             str(job.run_id) if job.run_id is not None else f"audit-{uuid4().hex[:12]}"
         )
+        job._set_config(config)
         self._register(job)
         job.publish_job_event(target=params.target or params.git_url)
         self._launch(job, job._run(config, params, wiki_path))
+        return job
+
+    def _resume_uncloned_run(
+        self,
+        *,
+        store: AuditStore,
+        run_id: int,
+        run: dict[str, Any],
+        target: str,
+        repos_dir: str,
+        results_dir: str,
+        wikis_dir: str,
+        selected_backend: str,
+        selected_model: str | None,
+        provider_mode: ProviderMode,
+        provider_base_url: str | None,
+        provider_api_key: str | None,
+        sandbox_mode: SandboxMode,
+        sandbox_runtime: SandboxRuntime,
+    ) -> AuditJob:
+        repos_root = os.path.realpath(os.path.expanduser(repos_dir))
+        rel = os.path.relpath(target, repos_root)
+        # Prefer the URL recorded with the run so an SSH-origin mirror is
+        # not silently resumed over HTTPS; fall back to the mirror path.
+        git_url = "https://" + rel.replace(os.sep, "/")
+        recorded_url = str(run.get("repo_url") or "").strip()
+        if recorded_url:
+            with contextlib.suppress(RepoError):
+                git_url = validate_remote_repo_url(recorded_url)
+        max_parallel, target_au_count = _validate_recorded_parallelism(run)
+        wiki_path = _recorded_local_wiki(run.get("wiki_path"), wikis_dir)
+        clone_params = AuditStartParams(
+            git_url=git_url,
+            repos_dir=repos_dir,
+            results_dir=results_dir,
+            max_parallel=max_parallel,
+            full_analysis=bool(run.get("full_analysis") or 0),
+            backend=selected_backend,
+            model=selected_model,
+            provider_mode=provider_mode,
+            provider_base_url=provider_base_url,
+            provider_api_key=provider_api_key,
+            target_au_count=target_au_count,
+            log_level=str(run.get("log_level") or "INFO"),
+            wiki=wiki_path,
+            sandbox_mode=sandbox_mode,
+            sandbox_runtime=sandbox_runtime,
+        )
+        self._check_start_allowed(target, run_id=run_id)
+        job = AuditJob(self, JOB_AUDIT)
+        config = job._build_preliminary_config(clone_params, target, wiki_path)
+        job.duration_seconds = max(float(run.get("duration_seconds") or 0), 0.0)
+        job.duration_known = bool(run.get("duration_known", True))
+        if not store.resume_cancelled_run(
+            run_id,
+            resumed_at=job.active_started_at,
+            backend=config.backend,
+            model=config.model,
+        ):
+            raise JobConflictError(
+                "The run is no longer resumable; refresh History and try again."
+            )
+        job.target_path = target
+        job.start_params = clone_params
+        job.state = STATE_RUNNING
+        job.run_id = run_id
+        job.job_key = str(run_id)
+        job._set_config(config)
+        self._register(job)
+        job.publish_job_event(target=git_url, resumed=True)
+        self._launch(job, job._run(config, clone_params, wiki_path))
         return job
 
     async def resume_cancelled(
@@ -1646,10 +1829,8 @@ class AuditJobManager:
             raise JobValidationError(
                 f"Unsupported selected backend: {selected_backend or 'empty'}"
             )
-        selected_model = (
-            local_claude_model() or model
-            if selected_backend == "claude" and provider_mode == "local"
-            else model
+        selected_model = _resolve_effective_model(
+            selected_backend, provider_mode, model
         )
 
         target = os.path.realpath(run.get("target") or "")
@@ -1669,66 +1850,22 @@ class AuditJobManager:
             and not run.get("commit")
             and not run.get("target_key")
         ):
-            repos_root = os.path.realpath(os.path.expanduser(repos_dir))
-            rel = os.path.relpath(target, repos_root)
-            # Prefer the URL recorded with the run so an SSH-origin mirror is
-            # not silently resumed over HTTPS; fall back to the mirror path.
-            git_url = "https://" + rel.replace(os.sep, "/")
-            recorded_url = str(run.get("repo_url") or "").strip()
-            if recorded_url:
-                with contextlib.suppress(RepoError):
-                    git_url = validate_remote_repo_url(recorded_url)
-            max_parallel = run.get("max_parallel")
-            target_au_count = run.get("target_au_count")
-            if not isinstance(max_parallel, int) or not 1 <= max_parallel <= 16:
-                raise JobValidationError("The recorded max_parallel value is invalid.")
-            if not isinstance(target_au_count, int) or (
-                target_au_count != -1 and target_au_count < 1
-            ):
-                raise JobValidationError(
-                    "The recorded target analysis-unit count is invalid."
-                )
-            wiki_path = _recorded_local_wiki(run.get("wiki_path"), wikis_dir)
-            clone_params = AuditStartParams(
-                git_url=git_url,
+            return self._resume_uncloned_run(
+                store=store,
+                run_id=run_id,
+                run=run,
+                target=target,
                 repos_dir=repos_dir,
                 results_dir=results_dir,
-                max_parallel=max_parallel,
-                backend=selected_backend,
-                model=selected_model,
+                wikis_dir=wikis_dir,
+                selected_backend=selected_backend,
+                selected_model=selected_model,
                 provider_mode=provider_mode,
                 provider_base_url=provider_base_url,
                 provider_api_key=provider_api_key,
-                target_au_count=target_au_count,
-                log_level=str(run.get("log_level") or "INFO"),
-                wiki=wiki_path,
                 sandbox_mode=sandbox_mode,
                 sandbox_runtime=sandbox_runtime,
             )
-            self._check_start_allowed(target, run_id=run_id)
-            job = AuditJob(self, JOB_AUDIT)
-            config = job._build_preliminary_config(clone_params, target, wiki_path)
-            job.duration_seconds = max(float(run.get("duration_seconds") or 0), 0.0)
-            job.duration_known = bool(run.get("duration_known", True))
-            if not store.resume_cancelled_run(
-                run_id,
-                resumed_at=job.active_started_at,
-                backend=config.backend,
-                model=config.model,
-            ):
-                raise JobConflictError(
-                    "The run is no longer resumable; refresh History and try again."
-                )
-            job.target_path = target
-            job._set_config(config)
-            job.start_params = clone_params
-            job.state = STATE_RUNNING
-            job.run_id = run_id
-            job.job_key = str(run_id)
-            self._register(job)
-            job.publish_job_event(target=git_url, resumed=True)
-            self._launch(job, job._run(config, clone_params, wiki_path))
-            return job
 
         if not os.path.isdir(target):
             raise JobValidationError(f"Source repository not found: {target}")
@@ -1738,55 +1875,20 @@ class AuditJobManager:
         recorded_commit = str(run.get("commit") or "")
         recorded_target_key = str(run.get("target_key") or "")
         if (
-            re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", recorded_commit) is None
+            _COMMIT_HEX_RE.fullmatch(recorded_commit) is None
             or not recorded_target_key
         ):
             raise JobValidationError(
                 "The cancelled run has no pinned source identity and cannot be safely continued."
             )
 
-        max_parallel = run.get("max_parallel")
-        target_au_count = run.get("target_au_count")
-        if not isinstance(max_parallel, int) or not 1 <= max_parallel <= 16:
-            raise JobValidationError("The recorded max_parallel value is invalid.")
-        if not isinstance(target_au_count, int) or (
-            target_au_count != -1 and target_au_count < 1
-        ):
-            raise JobValidationError(
-                "The recorded target analysis-unit count is invalid."
-            )
+        max_parallel, target_au_count = _validate_recorded_parallelism(run)
 
         wiki_path = _recorded_local_wiki(run.get("wiki_path"), wikis_dir)
         if run.get("wiki_path") and wiki_path is None:
             raise JobValidationError(
                 "The recorded Wiki is no longer available under the managed Wiki directory."
             )
-        def _known_disclosures_excluding_current_output() -> tuple[dict[str, Any], ...]:
-            current_output = os.path.realpath(output_dir)
-            retained: list[dict[str, Any]] = []
-            for entry in store.disclosure_dedupe_index():
-                belongs_to_current = False
-                try:
-                    links = json.loads(str(entry.get("artifact_links") or "[]"))
-                except (TypeError, ValueError):
-                    links = []
-                if isinstance(links, list):
-                    for link in links:
-                        if not isinstance(link, dict):
-                            continue
-                        path = link.get("path")
-                        if isinstance(path, str) and path:
-                            try:
-                                belongs_to_current = path_is_within(
-                                    os.path.realpath(path), current_output
-                                )
-                            except (OSError, ValueError):
-                                belongs_to_current = False
-                        if belongs_to_current:
-                            break
-                if not belongs_to_current:
-                    retained.append(entry)
-            return tuple(retained)
 
         sandbox_enabled, sandbox_network_enabled = sandbox_mode_flags(sandbox_mode)
         config = AuditConfig(
@@ -1810,40 +1912,12 @@ class AuditJobManager:
             sandbox_enabled=sandbox_enabled,
             sandbox_runtime=sandbox_runtime,
             sandbox_network_enabled=sandbox_network_enabled,
-            known_disclosures=_known_disclosures_excluding_current_output(),
+            known_disclosures=_known_disclosures_excluding_output(store, output_dir),
         )
         # Carry forward the original session's accounting: finish_run writes
         # these collectors wholesale, so seed them from the run row or the
         # earlier session's backend/model/cost history would be lost.
-        try:
-            prior_backends = json.loads(str(run.get("backends_used") or "[]"))
-        except ValueError:
-            prior_backends = []
-        if not isinstance(prior_backends, list) or not prior_backends:
-            prior_backends = [recorded_backend] if recorded_backend else []
-        for prior_backend in prior_backends:
-            backend_name = str(prior_backend)
-            if (
-                backend_name in {"claude", "codex"}
-                and backend_name not in config.backends_used
-            ):
-                config.backends_used.append(backend_name)
-        try:
-            prior_models = json.loads(str(run.get("models_used") or "[]"))
-        except ValueError:
-            prior_models = []
-        if isinstance(prior_models, list):
-            config.models_used.extend(str(m) for m in prior_models)
-        try:
-            prior_usage = json.loads(str(run.get("usage_stats") or "{}"))
-        except ValueError:
-            prior_usage = {}
-        if isinstance(prior_usage, dict):
-            for key, value in prior_usage.items():
-                try:
-                    config.usage_stats[str(key)] = float(value)
-                except (TypeError, ValueError):
-                    continue
+        _restore_prior_run_accounting(config, run, recorded_backend)
         params = AuditStartParams(
             target=target,
             output_dir=output_dir,
@@ -1867,11 +1941,11 @@ class AuditJobManager:
         job.duration_seconds = max(float(run.get("duration_seconds") or 0), 0.0)
         job.duration_known = bool(run.get("duration_known", True))
         job.target_path = target
-        job._set_config(config)
         job.start_params = params
         job.state = STATE_RESTORING
         job.run_id = run_id
         job.job_key = str(run_id)
+        job._set_config(config)
         self._register(job)
         job.publish_job_event(target=target, resumed=True)
         self._launch(
@@ -1946,17 +2020,12 @@ class AuditJobManager:
 
         target = os.path.realpath(str(candidate.get("target") or ""))
         if not _is_git_checkout(target):
-            repo_url = str(candidate.get("repo_url") or "")
-            if not repo_url:
-                raise JobValidationError(
+            repo_url = _validated_disclosure_repo_url(
+                candidate,
+                missing_message=(
                     "The selected Disclosure source checkout is unavailable and has no repository URL."
-                )
-            try:
-                validate_remote_repo_url(repo_url)
-            except RepoError as exc:
-                raise JobValidationError(
-                    f"The selected Disclosure repository URL is not allowed: {exc}"
-                ) from exc
+                ),
+            )
             target = os.path.realpath(repo_local_path(repo_url, params.repos_dir))
         self._check_start_allowed(target)
         self._check_history_write_headroom()
@@ -1981,10 +2050,8 @@ class AuditJobManager:
                 "cvss_score",
             )
         }
-        selected_model = (
-            local_claude_model() or params.model
-            if params.backend == "claude" and params.provider_mode == "local"
-            else params.model
+        selected_model = _resolve_effective_model(
+            params.backend, params.provider_mode, params.model
         )
         self.store.create_reproduction(
             job_key=job.job_key,

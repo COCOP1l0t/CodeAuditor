@@ -3,16 +3,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import shutil
-from typing import Any
 
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 from winpty import PtyProcess
 
+from ...logger import get_logger
 from ...process_supervisor import ProcessJob
+from ._common import (
+    DEFAULT_TERMINAL_COLS,
+    DEFAULT_TERMINAL_ROWS,
+    TERMINAL_OUTPUT_QUEUE_SIZE,
+    await_bridge_tasks,
+    build_terminal_env,
+    ready_payload,
+    receive_terminal_input,
+)
+
+logger = get_logger("web.terminal")
 
 
 def _terminal_shell() -> str:
@@ -21,35 +31,15 @@ def _terminal_shell() -> str:
     return os.environ.get("COMSPEC") or shutil.which("cmd.exe") or "cmd.exe"
 
 
-def _clamp_cols_rows(cols: Any, rows: Any) -> tuple[int, int] | None:
-    if (
-        not isinstance(cols, int)
-        or isinstance(cols, bool)
-        or not isinstance(rows, int)
-        or isinstance(rows, bool)
-    ):
-        return None
-    return min(max(cols, 20), 400), min(max(rows, 5), 200)
-
-
 async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
     """Run an interactive shell rooted at one validated Stage 5 PoC directory."""
     await websocket.accept()
-    env = os.environ.copy()
-    env.update(
-        {
-            "TERM": "xterm-256color",
-            "COLORTERM": "truecolor",
-            "CODE_AUDITOR_RUN_ID": str(candidate["run_id"]),
-            "CODE_AUDITOR_VULN_ID": candidate["vuln_id"],
-        }
-    )
-    dimensions = _clamp_cols_rows(100, 30)
-    if dimensions is None:  # pragma: no cover - constants are always valid
-        dimensions = (100, 30)
-    cols, rows = dimensions
+    env = build_terminal_env(candidate)
+    cols, rows = DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS
 
-    output: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=128)
+    output: asyncio.Queue[bytes | None] = asyncio.Queue(
+        maxsize=TERMINAL_OUTPUT_QUEUE_SIZE
+    )
     bridge_tasks: set[asyncio.Task[None]] = set()
     proc: PtyProcess | None = None
     process_job: ProcessJob | None = None
@@ -67,20 +57,13 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
             except (EOFError, OSError):
                 data = ""
             if data:
-                while True:
-                    if not output.full():
-                        output.put_nowait(data.encode("utf-8", "replace"))
-                        break
-                    # Drain before retrying so a slow browser client cannot
-                    # wedge the reader thread forever.
-                    await asyncio.sleep(0.02)
-            else:
-                if proc.isalive():
-                    await asyncio.sleep(0.01)
-                    continue
-                if not output.full():
-                    output.put_nowait(None)
-                return
+                await output.put(data.encode("utf-8", "replace"))
+                continue
+            if proc.isalive():
+                await asyncio.sleep(0.01)
+                continue
+            await output.put(None)
+            return
 
     async def send_output() -> None:
         while True:
@@ -89,31 +72,23 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
                 return
             await websocket.send_bytes(data)
 
-    async def receive_input() -> None:
+    async def write_input(text: str) -> None:
         assert proc is not None
-        while True:
-            message = await websocket.receive()
-            if message["type"] == "websocket.disconnect":
-                return
-            if message.get("bytes") is not None:
-                await asyncio.to_thread(proc.write, message["bytes"].decode("utf-8", "replace"))
-                continue
-            text = message.get("text")
-            if text is None:
-                continue
-            try:
-                payload = json.loads(text)
-            except json.JSONDecodeError:
-                continue
-            if payload.get("type") == "input" and isinstance(
-                payload.get("data"), str
-            ):
-                await asyncio.to_thread(proc.write, payload["data"])
-            elif payload.get("type") == "resize":
-                sized = _clamp_cols_rows(payload.get("cols"), payload.get("rows"))
-                if sized:
-                    rows, cols = sized[1], sized[0]
-                    await asyncio.to_thread(proc.setwinsize, rows, cols)
+        with contextlib.suppress(EOFError, OSError):
+            await asyncio.to_thread(proc.write, text)
+
+    async def resize_pty(new_cols: int, new_rows: int) -> None:
+        assert proc is not None
+        with contextlib.suppress(EOFError, OSError):
+            await asyncio.to_thread(proc.setwinsize, new_rows, new_cols)
+
+    async def receive_input() -> None:
+        await receive_terminal_input(
+            websocket,
+            on_bytes=lambda raw: write_input(raw.decode("utf-8", "replace")),
+            on_text=write_input,
+            on_resize=resize_pty,
+        )
 
     try:
         proc = PtyProcess.spawn(
@@ -130,31 +105,18 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
             process_job = None
             proc.close(force=True)
             raise
-        await websocket.send_json(
-            {
-                "type": "ready",
-                "run_id": candidate["run_id"],
-                "vuln_id": candidate["vuln_id"],
-                "title": candidate.get("title") or "",
-                "cwd": candidate["poc_dir"],
-            }
-        )
+        await websocket.send_json(ready_payload(candidate))
         reader = asyncio.create_task(read_loop())
         sender = asyncio.create_task(send_output())
         receiver = asyncio.create_task(receive_input())
         bridge_tasks.update({reader, sender, receiver})
-        done, pending = await asyncio.wait(
-            bridge_tasks, return_when=asyncio.FIRST_COMPLETED
-        )
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            with contextlib.suppress(WebSocketDisconnect):
-                task.result()
+        # Wait only on sender/receiver so EOF from reader lets sender flush
+        # remaining buffered bytes before tearing down the session.
+        await await_bridge_tasks({sender, receiver}, bridge_tasks)
     except WebSocketDisconnect:
         pass
     except Exception:
+        logger.exception("Windows PoC terminal session failed.")
         with contextlib.suppress(Exception):
             await websocket.send_json(
                 {"type": "error", "detail": "Terminal session failed."}

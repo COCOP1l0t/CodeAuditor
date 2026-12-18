@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .agent import _is_non_retryable_agent_error
 from .checkpoint import CheckpointManager
 from .config import AuditConfig, sandbox_mode_flags
 from .db import (
@@ -33,8 +34,12 @@ from .db import (
 from .disclosures import build_dedupe_key
 from .logger import configure_logging, get_logger
 from .orchestrator import finish_run_trajectory, start_run_trajectory
-from .poc_artifacts import resolve_stage5_report_path
-from .repos import capture_repo_identity, create_detached_worktree
+from .poc_artifacts import resolve_stage5_report_path, validate_vuln_id
+from .repos import (
+    capture_repo_identity,
+    cleanup_poc_worktree,
+    create_detached_worktree,
+)
 from .reproduction_status import is_reproduced_status, read_reproduction_status
 from .stages.stage5 import _run_reproduce
 from .stages.stage6 import _run_disclosure
@@ -44,9 +49,6 @@ from .web.settings import DEFAULT_SETTINGS_PATH, WebSettings, load_web_settings
 logger = get_logger("poc_backfill")
 
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-# Matching the Web/Stage 4 identifier shape keeps a tampered finding's ``id``
-# from becoming a path component of the recovery output.
-_VULN_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _SKIPPED_REVIEW_STATUSES = {"duplicated", "rejected", "slop"}
 _PROVIDER_BLOCKER_MARKERS = (
     "failed to authenticate",
@@ -186,6 +188,8 @@ def _git_has_commit(target: str, commit: str) -> bool:
 
 
 def _provider_is_unavailable(exc: Exception) -> bool:
+    if _is_non_retryable_agent_error(exc):
+        return True
     message = str(exc).casefold()
     return any(marker in message for marker in _PROVIDER_BLOCKER_MARKERS)
 
@@ -200,10 +204,22 @@ def discover_candidates(
     """Return exact-source candidates and explicitly skipped rows."""
     candidates: list[BackfillCandidate] = []
     skipped: list[dict[str, str]] = []
+
+    def _skip(project: str, dedupe_key: str, title: str, reason: str) -> None:
+        skipped.append(
+            {
+                "project": project,
+                "dedupe_key": dedupe_key,
+                "title": title,
+                "reason": reason,
+            }
+        )
+
     with store._connect() as conn:  # The maintenance workflow needs source-run provenance.
         for entry in store.list_disclosed():
             project = str(entry.get("project") or "")
             dedupe_key = str(entry.get("dedupe_key") or "")
+            title = str(entry.get("title") or "")
             if projects and project not in projects:
                 continue
             if dedupe_keys and dedupe_key not in dedupe_keys:
@@ -226,14 +242,7 @@ def discover_candidates(
                 None,
             )
             if stage4 is None:
-                skipped.append(
-                    {
-                        "project": project,
-                        "dedupe_key": dedupe_key,
-                        "title": str(entry.get("title") or ""),
-                        "reason": "missing registered Stage 4 finding",
-                    }
-                )
+                _skip(project, dedupe_key, title, "missing registered Stage 4 finding")
                 continue
             artifact = store.get_disclosed_artifact(
                 project, dedupe_key, int(stage4["index"])
@@ -242,23 +251,14 @@ def discover_candidates(
             try:
                 finding = _load_finding(finding_path)
             except ValueError as exc:
-                skipped.append(
-                    {
-                        "project": project,
-                        "dedupe_key": dedupe_key,
-                        "title": str(entry.get("title") or ""),
-                        "reason": str(exc),
-                    }
-                )
+                _skip(project, dedupe_key, title, str(exc))
                 continue
             if build_dedupe_key(finding, entry.get("repo_url")) != dedupe_key:
-                skipped.append(
-                    {
-                        "project": project,
-                        "dedupe_key": dedupe_key,
-                        "title": str(entry.get("title") or ""),
-                        "reason": "Stage 4 finding no longer matches the Disclosure key",
-                    }
+                _skip(
+                    project,
+                    dedupe_key,
+                    title,
+                    "Stage 4 finding no longer matches the Disclosure key",
                 )
                 continue
 
@@ -273,14 +273,7 @@ def discover_candidates(
                     if review_status in _SKIPPED_REVIEW_STATUSES
                     else "latest reproduction status is false-positive"
                 )
-                skipped.append(
-                    {
-                        "project": project,
-                        "dedupe_key": dedupe_key,
-                        "title": str(entry.get("title") or ""),
-                        "reason": reason,
-                    }
-                )
+                _skip(project, dedupe_key, title, reason)
                 continue
 
             commit = str(entry.get("audited_commit") or "").lower()
@@ -289,28 +282,18 @@ def discover_candidates(
             source_run = _source_run(conn, source_output, commit)
             if (
                 not _COMMIT_RE.fullmatch(commit)
-                or not vuln_id
-                or _VULN_ID_RE.fullmatch(vuln_id) is None
+                or validate_vuln_id(vuln_id) is None
                 or source_run is None
             ):
-                skipped.append(
-                    {
-                        "project": project,
-                        "dedupe_key": dedupe_key,
-                        "title": str(entry.get("title") or ""),
-                        "reason": "incomplete historical run provenance",
-                    }
-                )
+                _skip(project, dedupe_key, title, "incomplete historical run provenance")
                 continue
             target = os.path.realpath(str(source_run["target"] or ""))
             if not os.path.isdir(target) or not _git_has_commit(target, commit):
-                skipped.append(
-                    {
-                        "project": project,
-                        "dedupe_key": dedupe_key,
-                        "title": str(entry.get("title") or ""),
-                        "reason": "audited Git commit is unavailable in the source mirror",
-                    }
+                _skip(
+                    project,
+                    dedupe_key,
+                    title,
+                    "audited Git commit is unavailable in the source mirror",
                 )
                 continue
 
@@ -423,6 +406,27 @@ def _copy_finding(candidate: BackfillCandidate, output_dir: str) -> str:
     return str(destination)
 
 
+async def _complete_stage6_disclosure(
+    store: AuditStore,
+    run_id: int,
+    output_dir: str,
+    candidate: BackfillCandidate,
+    stage5_report: str,
+    config: AuditConfig,
+    checkpoint: CheckpointManager,
+) -> str:
+    stage6_report = await _run_disclosure(stage5_report, config, checkpoint)
+    store.persist_artifacts(run_id, output_dir)
+    terminal = store.get_disclosed_terminal_candidate(
+        candidate.project, candidate.dedupe_key
+    )
+    if stage6_report is None or terminal is None:
+        raise RuntimeError(
+            "reproduced Stage 5 result did not yield a registered Stage 6 terminal"
+        )
+    return stage6_report
+
+
 async def _run_group(
     store: AuditStore,
     settings: WebSettings,
@@ -508,9 +512,29 @@ async def _run_group(
                     candidate.commit[:12],
                     candidate.title,
                 )
-                stage5_report = await _run_reproduce(
-                    finding_path, config, checkpoint
-                )
+                stage5_cleanup_warning: str | None = None
+                try:
+                    stage5_report = await _run_reproduce(
+                        finding_path, config, checkpoint
+                    )
+                except Exception as stage5_exc:
+                    if not _is_nonfatal_cleanup_error(stage5_exc):
+                        raise
+                    # Docker's asynchronous ``--rm`` teardown is not a PoC
+                    # failure: the task may already have exported a reproduced
+                    # report. Re-resolve it before labelling the outcome.
+                    stage5_cleanup_warning = str(stage5_exc)
+                    logger.warning(
+                        "Backfill: non-fatal Stage 5 cleanup race for %s/%s: %s",
+                        candidate.project,
+                        candidate.vuln_id,
+                        stage5_exc,
+                    )
+                    stage5_report = _retained_reproduced_report(candidate, output_dir)
+                    warnings.append(
+                        f"{candidate.project}/{candidate.vuln_id}: {stage5_exc}"
+                    )
+                    result["warning"] = stage5_cleanup_warning
                 store.persist_artifacts(run_id, output_dir)
                 if stage5_report is None:
                     result["result"] = "not-reproduced"
@@ -529,65 +553,31 @@ async def _run_group(
                     results.append(result)
                     continue
 
-                stage6_report = await _run_disclosure(
-                    stage5_report, config, checkpoint
+                stage6_report = await _complete_stage6_disclosure(
+                    store,
+                    run_id,
+                    output_dir,
+                    candidate,
+                    stage5_report,
+                    config,
+                    checkpoint,
                 )
-                store.persist_artifacts(run_id, output_dir)
-                terminal = store.get_disclosed_terminal_candidate(
-                    candidate.project, candidate.dedupe_key
-                )
-                if stage6_report is None or terminal is None:
-                    raise RuntimeError(
-                        "reproduced Stage 5 result did not yield a registered Stage 6 terminal"
-                    )
                 result["result"] = "reproduced"
                 result["stage5_report"] = stage5_report
                 result["stage6_report"] = stage6_report
             except Exception as exc:
                 message = f"{candidate.project}/{candidate.vuln_id}: {exc}"
                 logger.exception("Backfill failed for %s", message)
-                if _is_nonfatal_cleanup_error(exc):
-                    # Docker's asynchronous ``--rm`` teardown is not a PoC
-                    # failure: the task may already have exported a reproduced
-                    # report. Re-resolve it before labelling the outcome.
-                    retained = _retained_reproduced_report(candidate, output_dir)
-                    if retained is not None:
-                        try:
-                            stage6_report = await _run_disclosure(
-                                retained, config, checkpoint
-                            )
-                            store.persist_artifacts(run_id, output_dir)
-                            terminal = store.get_disclosed_terminal_candidate(
-                                candidate.project, candidate.dedupe_key
-                            )
-                            if stage6_report is not None and terminal is not None:
-                                result["result"] = "reproduced"
-                                result["stage5_report"] = retained
-                                result["stage6_report"] = stage6_report
-                                result["warning"] = str(exc)
-                                results.append(result)
-                                continue
-                        except Exception as inner:
-                            logger.exception(
-                                "Backfill: Stage 6 failed after a cleanup race for %s",
-                                message,
-                            )
-                            errors.append(f"{message} (stage6: {inner})")
-                            result["error"] = str(inner)
-                            results.append(result)
-                            continue
-                    result["result"] = "not-reproduced"
-                    result["warning"] = str(exc)
-                    warnings.append(message)
-                else:
-                    errors.append(message)
-                    result["error"] = str(exc)
+                errors.append(message)
+                result["error"] = str(exc)
                 if _provider_is_unavailable(exc):
                     results.append(result)
                     provider_unavailable = True
                     raise BackfillProviderUnavailable(message) from exc
             results.append(result)
     finally:
+        if not config.sandbox_enabled and config.poc_worktree:
+            await cleanup_poc_worktree(first.target, output_dir, config.poc_worktree)
         finish_run_trajectory(config, trajectory_root)
         status = (
             RUN_FAILED

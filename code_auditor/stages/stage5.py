@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import shutil
+from collections.abc import Callable
 from typing import TypedDict
 
 from ..agent import run_agent
@@ -139,6 +140,40 @@ def _resolve_reproduction_report(poc_dir: str) -> str | None:
         return fp_report_path
 
     return None
+
+
+async def _retain_with_single_repair[T](
+    *,
+    retained_source: str,
+    vuln_id: str,
+    label: str,
+    repair_prompt_builder: Callable[[RetentionError], str],
+    validate_or_export: Callable[[], T],
+    work_config: AuditConfig,
+    config: AuditConfig,
+    poc_target: str,
+    log_file: str,
+    sandbox: DockerScratch | None,
+) -> T:
+    """Validate/export retained Stage 5 artifacts with one bounded agent repair."""
+    secure_generated_manifest_mode(retained_source)
+    try:
+        return validate_or_export()
+    except RetentionError as exc:
+        logger.warning(
+            "Stage 5: %s for %s: %s. Requesting one bounded repair.",
+            label,
+            vuln_id,
+            exc,
+        )
+        await run_agent(
+            repair_prompt_builder(exc),
+            work_config,
+            max_turns=15,
+            **_poc_agent_kwargs(config, poc_target, log_file, sandbox),
+        )
+        secure_generated_manifest_mode(retained_source)
+        return validate_or_export()
 
 
 async def _run_reproduce(
@@ -287,24 +322,12 @@ async def _run_reproduce(
             persistent_destination = persistent_poc_dir
             if os.path.basename(retained_source).endswith("_fp"):
                 persistent_destination += "_fp"
-            secure_generated_manifest_mode(retained_source)
-            try:
-                manifest = export_retained_artifacts(
-                    retained_source,
-                    persistent_destination,
-                    required_paths=("report.md", "reproduce.sh"),
-                    max_file_bytes=config.retain_max_file_bytes,
-                    max_total_bytes=config.retain_max_total_bytes,
-                )
-            except RetentionError as exc:
-                manifest_path = os.path.join(retained_source, "retain-manifest.json")
-                logger.warning(
-                    "Stage 5: Retain manifest validation failed for %s: %s. "
-                    "Requesting one bounded repair.",
-                    vuln_id,
-                    exc,
-                )
-                repair_prompt = (
+            manifest_path = os.path.join(retained_source, "retain-manifest.json")
+            manifest = await _retain_with_single_repair(
+                retained_source=retained_source,
+                vuln_id=vuln_id,
+                label="Retain manifest validation failed",
+                repair_prompt_builder=lambda exc: (
                     f"The Stage 5 retain manifest at `{manifest_path}` was rejected: "
                     f"{exc}. Repair only `retain-manifest.json` so it exactly follows "
                     "the schema in the Stage 5 instructions and lists the existing, "
@@ -314,21 +337,20 @@ async def _run_reproduce(
                     "agent.log, build trees, caches, source checkouts, binaries, or "
                     "other disposable files. Do not alter the reproduction result or "
                     "create any new runtime evidence."
-                )
-                await run_agent(
-                    repair_prompt,
-                    work_config,
-                    max_turns=15,
-                    **_poc_agent_kwargs(config, poc_target, log_file, sandbox),
-                )
-                secure_generated_manifest_mode(retained_source)
-                manifest = export_retained_artifacts(
+                ),
+                validate_or_export=lambda: export_retained_artifacts(
                     retained_source,
                     persistent_destination,
                     required_paths=("report.md", "reproduce.sh"),
                     max_file_bytes=config.retain_max_file_bytes,
                     max_total_bytes=config.retain_max_total_bytes,
-                )
+                ),
+                work_config=work_config,
+                config=config,
+                poc_target=poc_target,
+                log_file=log_file,
+                sandbox=sandbox,
+            )
             logger.info(
                 "Stage 5: Exported %d retained files (%d bytes) for %s.",
                 len(manifest.files),
@@ -339,41 +361,29 @@ async def _run_reproduce(
 
         if sandbox is None and reproduced and resolved_report is not None:
             retained_source = os.path.dirname(resolved_report)
-            secure_generated_manifest_mode(retained_source)
-            try:
-                load_retain_manifest(
-                    retained_source,
-                    required_paths=("report.md", "reproduce.sh"),
-                    max_file_bytes=config.retain_max_file_bytes,
-                    max_total_bytes=config.retain_max_total_bytes,
-                )
-            except RetentionError as exc:
-                logger.warning(
-                    "Stage 5: Local retained package for %s is invalid: %s. "
-                    "Requesting one bounded repair.",
-                    vuln_id,
-                    exc,
-                )
-                repair_prompt = (
+            await _retain_with_single_repair(
+                retained_source=retained_source,
+                vuln_id=vuln_id,
+                label="Local retained package is invalid",
+                repair_prompt_builder=lambda exc: (
                     f"The local Stage 5 retained package at `{retained_source}` is invalid: "
                     f"{exc}. Repair `retain-manifest.json` and the minimal retained files it "
                     "lists. Keep `report.md` and `reproduce.sh`; make the reproducer portable "
                     "by removing references to CodeAuditor scratch/worktree/toolchain/home "
                     "state. Do not rerun the PoC or change the observed reproduction result."
-                )
-                await run_agent(
-                    repair_prompt,
-                    work_config,
-                    max_turns=15,
-                    **_poc_agent_kwargs(config, poc_target, log_file, sandbox),
-                )
-                secure_generated_manifest_mode(retained_source)
-                load_retain_manifest(
+                ),
+                validate_or_export=lambda: load_retain_manifest(
                     retained_source,
                     required_paths=("report.md", "reproduce.sh"),
                     max_file_bytes=config.retain_max_file_bytes,
                     max_total_bytes=config.retain_max_total_bytes,
-                )
+                ),
+                work_config=work_config,
+                config=config,
+                poc_target=poc_target,
+                log_file=log_file,
+                sandbox=sandbox,
+            )
 
     if resolved_report is None:
         # No retained report means the task did not finish; leave the

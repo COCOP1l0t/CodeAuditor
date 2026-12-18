@@ -40,7 +40,12 @@ from ..submission_policy import (
     enforce_email_policy,
     write_submission_policy,
 )
-from ..utils import collect_parallel_results, extract_json_object, run_parallel_limited
+from ..utils import (
+    callable_accepts_kwarg,
+    collect_parallel_results,
+    extract_json_object,
+    run_parallel_limited,
+)
 from ..validation.stage5 import validate_stage5_trigger_graph
 from ..validation.stage6 import _report_sections, validate_stage6_disclosure
 from ..wiki import build_wiki_context
@@ -50,7 +55,10 @@ logger = get_logger("stage6")
 # Stage 6 agents verify reproduction, create minimal PoCs, and write
 # polished disclosure artifacts — similar complexity to Stage 5.
 _MAX_TURNS = 500
+_REPAIR_MAX_TURNS = 15
 _DEFAULT_EFFORT = "medium"
+_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 
 
 @dataclass(frozen=True)
@@ -184,10 +192,15 @@ def _normalize_disclosure_package(disclosure_dir: str) -> None:
         and (base / path).is_file()
     ]
     temporary = base / ".disclosure.zip.tmp"
-    with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for relative in zip_paths:
-            archive.write(base / relative, arcname=relative)
-    os.replace(temporary, base / "disclosure.zip")
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for relative in zip_paths:
+                archive.write(base / relative, arcname=relative)
+        os.replace(temporary, base / "disclosure.zip")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
 
     retained_paths = [
         path
@@ -230,12 +243,11 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def _extract_report_title(report_path: str) -> str | None:
+def _extract_report_title_from_text(content: str) -> str | None:
     """Return the first Markdown heading outside fenced code blocks."""
-    content = _read_text(report_path)
     fence = ""
     for line in content.splitlines():
-        marker = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
+        marker = _FENCE_RE.match(line)
         if marker:
             token = marker[1]
             if not fence:
@@ -245,12 +257,17 @@ def _extract_report_title(report_path: str) -> str | None:
             continue
         if fence:
             continue
-        heading = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+        heading = _HEADING_RE.match(line)
         if heading:
             title = heading[1].strip()
             if title:
                 return title
     return None
+
+
+def _extract_report_title(report_path: str) -> str | None:
+    """Return the first Markdown heading outside fenced code blocks."""
+    return _extract_report_title_from_text(_read_text(report_path))
 
 
 def _extract_report_section(content: str, heading: str) -> str | None:
@@ -265,14 +282,15 @@ def _fallback_finding_from_report(
 ) -> dict[str, Any]:
     """Build deterministic finding metadata when Stage 4 JSON is unavailable."""
     content = _read_text(report_path)
-    title = _extract_report_title(report_path) or vuln_id or Path(report_path).stem
-    trigger = _extract_report_section(content, "Trigger") or title
+    sections, _ = _report_sections(content)
+    title = _extract_report_title_from_text(content) or vuln_id or Path(report_path).stem
+    trigger = sections.get("trigger") or title
     summary = (
-        _extract_report_section(content, "Summary")
-        or _extract_report_section(content, "Reproduction")
+        sections.get("summary")
+        or sections.get("reproduction")
         or "Stage 5 reproduction report was processed without a valid Stage 4 finding."
     )
-    location = _extract_report_section(content, "Location")
+    location = sections.get("location")
     fallback_location = single_line(location) if location else f"stage5-report:{title}"
 
     return {
@@ -558,6 +576,8 @@ async def _run_disclosure(
     report_path: str,
     config: AuditConfig,
     checkpoint: CheckpointManager,
+    *,
+    submission_policy: SubmissionPolicy | None = None,
 ) -> str | None:
     """Prepare disclosure artifacts for a single reproduced vulnerability."""
     vuln_id = _vuln_id_from_report(report_path)
@@ -573,7 +593,8 @@ async def _run_disclosure(
     )
     persistent_disclosure_dir = os.path.join(persistent_stage6_vuln_dir, "disclosure")
     persistent_disclosure_report = os.path.join(persistent_disclosure_dir, "report.md")
-    submission_policy = detect_submission_policy(config.target)
+    if submission_policy is None:
+        submission_policy = detect_submission_policy(config.target)
     submission_policy_path = os.path.join(
         persistent_stage6_vuln_dir, "submission-policy.json"
     )
@@ -694,7 +715,7 @@ async def _run_disclosure(
                 current_prompt,
                 work_config,
                 cwd=poc_target,
-                max_turns=_MAX_TURNS,
+                max_turns=_REPAIR_MAX_TURNS if attempt else _MAX_TURNS,
                 model=select_poc_model(config),
                 effort=_DEFAULT_EFFORT,
                 log_file=log_file,
@@ -824,10 +845,25 @@ async def run_stage6(
                 detail=f"Prepared {prepared}/{len(candidates)} disclosure packages",
             )
 
+    submission_policy = detect_submission_policy(config.target)
+    pass_policy = callable_accepts_kwarg(_run_disclosure, "submission_policy")
+
+    async def disclose_candidate(
+        candidate: _DisclosureCandidate, _index: int
+    ) -> str | None:
+        if pass_policy:
+            return await _run_disclosure(
+                candidate.report_path,
+                config,
+                checkpoint,
+                submission_policy=submission_policy,
+            )
+        return await _run_disclosure(candidate.report_path, config, checkpoint)
+
     results = await run_parallel_limited(
         candidates,
         config.max_parallel,
-        lambda candidate, _: _run_disclosure(candidate.report_path, config, checkpoint),
+        disclose_candidate,
         on_complete=task_complete,
     )
 

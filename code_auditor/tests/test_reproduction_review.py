@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from code_auditor.config import AuditConfig, ValidationIssue
 from code_auditor import reproduction_review
+from code_auditor.config import AuditConfig, ValidationIssue
 
 
 @pytest.mark.asyncio

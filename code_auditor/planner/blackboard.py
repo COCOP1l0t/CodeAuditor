@@ -12,11 +12,11 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from ..checkpoint import CheckpointManager
-from ..config import AuditConfig, AnalysisUnit
+from ..config import AnalysisUnit, AuditConfig
 from ..logger import get_logger
 from ..stage_state import StageStateStore
 from .intent import Intent
-from .work_item import WorkItem, WorkItemStatus, WorkerReport
+from .work_item import WorkerReport, WorkItem, WorkItemStatus
 
 logger = get_logger("planner.blackboard")
 

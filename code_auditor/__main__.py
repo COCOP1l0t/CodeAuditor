@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from .db import AuditStore, DEFAULT_DB_PATH
+from .db import DEFAULT_DB_PATH, AuditStore
 from .repos import DEFAULT_RESULTS_DIR
 from .review_cleanup import (
     ReviewedCleanupError,

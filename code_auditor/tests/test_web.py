@@ -30,9 +30,7 @@ from code_auditor.db import (
     compute_target_key,
 )
 from code_auditor.process_tree import CURRENT_AUDIT_PROCESS_MARKER
-from code_auditor.web import create_app
-from code_auditor.web import job as job_module
-from code_auditor.web import server as server_module
+from code_auditor.web import create_app, job as job_module, server as server_module
 from code_auditor.web.job import (
     STATE_CANCELLED,
     STATE_DONE,
@@ -53,7 +51,6 @@ from code_auditor.web.progress import (
     WebProgressReporter,
 )
 from code_auditor.web.settings import WebSettings
-
 
 # ── WebProgressReporter / EventBus ───────────────────────────────────────────
 

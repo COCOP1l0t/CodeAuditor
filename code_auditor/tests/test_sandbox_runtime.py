@@ -12,8 +12,10 @@ import pytest
 from code_auditor import agent, sandbox
 from code_auditor.config import AuditConfig
 from code_auditor.sandbox_records import (
-    create_execution_directory, list_sandbox_executions,
-    read_execution_records, write_execution_record,
+    create_execution_directory,
+    list_sandbox_executions,
+    read_execution_records,
+    write_execution_record,
 )
 
 pytestmark = pytest.mark.skipif(

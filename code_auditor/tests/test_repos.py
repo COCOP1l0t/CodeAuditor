@@ -15,7 +15,6 @@ from code_auditor.repos import (
     validate_remote_repo_url,
 )
 
-
 # ── repo_local_path ──────────────────────────────────────────────────────────
 
 

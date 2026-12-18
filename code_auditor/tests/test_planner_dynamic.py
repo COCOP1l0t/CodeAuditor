@@ -30,7 +30,6 @@ from code_auditor.planner import (
 )
 from code_auditor.stage_state import read_stage_state
 
-
 _BASE_WORKER_KINDS = (
     "setup",
     "context",

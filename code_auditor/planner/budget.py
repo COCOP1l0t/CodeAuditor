@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import Mapping
 
 DEFAULT_MAX_INTENTS = 64
 DEFAULT_MAX_DEPTH = 2

@@ -11,8 +11,7 @@ from code_auditor.checkpoint import CheckpointManager
 from code_auditor.config import AnalysisUnit, AuditConfig
 from code_auditor.parsing.stage2 import parse_au_files, parse_auditing_focus
 from code_auditor.prompts import load_prompt
-from code_auditor.stages import stage3
-from code_auditor.stages import stage4
+from code_auditor.stages import stage3, stage4
 from code_auditor.validation.stage2 import (
     validate_stage2_au_file,
     validate_stage2_dir,

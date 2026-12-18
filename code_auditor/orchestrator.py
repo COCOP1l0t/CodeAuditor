@@ -9,14 +9,6 @@ from .config import AuditConfig
 from .layout import markers_dir, stage3_paths, stage4_paths, stage5_paths
 from .logger import get_logger
 from .observations import render_observations_mirror
-from .stage_state import StageStateStore
-from .stages.stage0 import run_setup
-from .stages.stage1 import run_stage1
-from .stages.stage2 import run_stage2
-from .stages.stage3 import run_stage3
-from .stages.stage4 import run_stage4
-from .stages.stage5 import run_stage5
-from .stages.stage6 import run_stage6
 from .planner import (
     Budget,
     DispatchPolicy,
@@ -56,7 +48,6 @@ from .planner.adapters import (
 from .planner.policy import (
     select_stage5_vulnerabilities as _select_stage5_vulnerabilities,  # noqa: F401
 )
-
 from .run_trajectory import (
     _BACKFILL_MAX_FILE_BYTES as _BACKFILL_MAX_FILE_BYTES,
     _BACKFILL_MAX_FILES as _BACKFILL_MAX_FILES,
@@ -68,6 +59,14 @@ from .run_trajectory import (
     finish_run_trajectory as finish_run_trajectory,
     start_run_trajectory as start_run_trajectory,
 )
+from .stage_state import StageStateStore
+from .stages.stage0 import run_setup
+from .stages.stage1 import run_stage1
+from .stages.stage2 import run_stage2
+from .stages.stage3 import run_stage3
+from .stages.stage4 import run_stage4
+from .stages.stage5 import run_stage5
+from .stages.stage6 import run_stage6
 
 logger = get_logger("orchestrator")
 

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from code_auditor.config import AuditConfig
 from code_auditor.sandbox import (
     DOCKER_CWD_ENV,
     DOCKER_SPEC_ENV,
@@ -18,7 +19,6 @@ from code_auditor.sandbox import (
     docker_cli_command,
     inspect_docker_sandbox_environment,
 )
-from code_auditor.config import AuditConfig
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="Docker sandbox paths target Linux"

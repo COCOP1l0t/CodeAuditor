@@ -17,16 +17,16 @@ from typing import TYPE_CHECKING, Any, TextIO
 from uuid import uuid4
 
 from .agent_runtime import (
-    AGENT_PROCESS_MARKER_ENV as AGENT_PROCESS_MARKER_ENV,
     _AGENT_PROCESS_REGISTRAR,
+    AGENT_PROCESS_MARKER_ENV as AGENT_PROCESS_MARKER_ENV,
     _AgentRunControl,
     _process_has_agent_marker as _process_has_agent_marker,
     _register_current_agent_process,
 )
 from .config import AuditConfig, ValidationIssue, resolve_agent_model
+from .logger import get_logger
 from .secure_fs import SecureFSError, harden_private_file, require_regular_file
 from .stage_runtime import repair_until_valid
-from .logger import get_logger
 from .trajectory import (
     BLOBS_DIRNAME,
     TrajectoryRecorder,
@@ -349,8 +349,7 @@ def _load_claude_sdk():  # type: ignore[no-untyped-def]
     try:
         from claude_code_sdk import ClaudeCodeOptions, query
         from claude_code_sdk._errors import ProcessError
-        from claude_code_sdk._internal import client as sdk_client
-        from claude_code_sdk._internal import message_parser as mp
+        from claude_code_sdk._internal import client as sdk_client, message_parser as mp
         from claude_code_sdk._internal.transport import subprocess_cli as transport
     except ImportError as exc:
         raise RuntimeError(
@@ -683,9 +682,9 @@ def _load_codex_sdk() -> _CodexSdk:
     except ImportError as openai_codex_exc:
         try:
             from codex_app_server import (  # type: ignore[import-not-found]
-                AskForApproval,
-                AppServerConfig,
                 AppServerClient,
+                AppServerConfig,
+                AskForApproval,
                 AsyncCodex,
                 ReasoningEffort,
                 SandboxPolicy,

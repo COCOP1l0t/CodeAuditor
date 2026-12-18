@@ -6,9 +6,9 @@ import asyncio
 import json
 import os
 import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import Callable, Mapping, Sequence
 
 from .agent import run_agent
 from .config import AuditConfig

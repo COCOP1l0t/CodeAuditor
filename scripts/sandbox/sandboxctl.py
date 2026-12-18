@@ -11,7 +11,6 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-
 from typing import Literal
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -63,7 +62,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         from code_auditor.config import AuditConfig
-        from code_auditor.sandbox import DockerSandboxError, inspect_docker_sandbox_environment
+        from code_auditor.sandbox import (
+            DockerSandboxError,
+            inspect_docker_sandbox_environment,
+        )
     except ImportError:
         parser.exit(1, "Use the uv project environment: uv sync --locked && uv run python scripts/sandbox/sandboxctl.py\n")
     try:

@@ -6,10 +6,10 @@ import asyncio
 import contextlib
 import os
 import signal
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Protocol
-from collections.abc import Callable
 from uuid import uuid4
 
 from .logger import get_logger

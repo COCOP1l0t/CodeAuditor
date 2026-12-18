@@ -28,7 +28,11 @@ from ..retention import (
 )
 from ..sandbox import DockerScratch, docker_scratch
 from ..stage_runtime import ProgressReporter, finalize_checkpoint, repair_until_valid
-from ..utils import collect_parallel_results, format_validation_issues, run_parallel_limited
+from ..utils import (
+    collect_parallel_results,
+    format_validation_issues,
+    run_parallel_limited,
+)
 from ..validation.stage5 import validate_stage5_trigger_graph
 from ..wiki import build_wiki_context
 

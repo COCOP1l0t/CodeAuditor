@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
+from code_auditor.secure_fs import private_file_is_secure
 from code_auditor.web.settings import (
     WebSettings,
     WebSettingsError,
     load_web_settings,
     update_agent_settings,
 )
-from code_auditor.secure_fs import private_file_is_secure
 
 
 def _assert_private_config(path: Path) -> None:

@@ -1310,8 +1310,9 @@ def test_list_runs_filter_by_target(tmp_path) -> None:
 
 
 def test_import_results_tree_maps_targets_and_dates(tmp_path, monkeypatch) -> None:
-    import code_auditor.db as db_module
     from datetime import datetime
+
+    import code_auditor.db as db_module
 
     root = tmp_path / "results"
     for project, day in (("qemu", "20260102"), ("other", "20260304")):

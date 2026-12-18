@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from typing import Any
-from collections.abc import Mapping
 
 from ..logger import get_logger
 from ..utils import record_task_error
@@ -18,7 +17,7 @@ from .intent import Intent
 from .model_pool import IntentMetrics, ModelPool, UsageLedger
 from .planner import Planner, PlannerDecision
 from .policy import DispatchPolicy
-from .work_item import WorkItem, WorkItemStatus, WorkerReport
+from .work_item import WorkerReport, WorkItem, WorkItemStatus
 
 Worker = Callable[[Intent, Any], Awaitable[WorkerReport]]
 

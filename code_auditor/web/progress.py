@@ -17,8 +17,8 @@ import logging
 import threading
 import time
 from collections import deque
-from contextvars import ContextVar
 from collections.abc import Callable
+from contextvars import ContextVar
 
 from ..stage_state import StageStatus
 

@@ -9,10 +9,10 @@ explicit persisted ``approved`` decision from a human reviewer.
 from __future__ import annotations
 
 import inspect
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
-from collections.abc import Awaitable, Callable, Mapping
 
 if TYPE_CHECKING:
     from ..db import AuditStore

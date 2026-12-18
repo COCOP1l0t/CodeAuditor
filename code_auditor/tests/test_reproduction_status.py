@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from code_auditor.reproduction_status import _find_status_value, read_reproduction_status
+from code_auditor.reproduction_status import (
+    _find_status_value,
+    read_reproduction_status,
+)
 
 
 def test_broader_negation_phrasings_are_not_reproduced() -> None:

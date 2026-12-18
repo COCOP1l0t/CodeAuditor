@@ -13,9 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from code_auditor import __main__ as main_module
-from code_auditor import agent
-from code_auditor import config as config_module
+from code_auditor import __main__ as main_module, agent, config as config_module
 from code_auditor.__main__ import _build_parser
 from code_auditor.config import (
     DEFAULT_CLAUDE_MODEL,

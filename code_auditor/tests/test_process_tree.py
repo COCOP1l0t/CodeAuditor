@@ -8,8 +8,7 @@ import time
 
 import pytest
 
-from code_auditor import agent
-from code_auditor import process_tree
+from code_auditor import agent, process_tree
 
 
 class FakeProcess:

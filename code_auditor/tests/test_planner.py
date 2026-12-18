@@ -12,7 +12,6 @@ from code_auditor.checkpoint import CheckpointManager
 from code_auditor.config import AnalysisUnit, AuditConfig
 from code_auditor.db import AuditStore
 from code_auditor.layout import stage1_paths, stage4_paths, stage_dir
-from code_auditor.stage_state import read_stage_state
 from code_auditor.planner import (
     PIPELINE_STEPS,
     BlackboardView,
@@ -29,6 +28,7 @@ from code_auditor.planner import (
     pipeline_intents,
     resolve_planner_mode,
 )
+from code_auditor.stage_state import read_stage_state
 
 
 def _intent(**overrides: object) -> Intent:

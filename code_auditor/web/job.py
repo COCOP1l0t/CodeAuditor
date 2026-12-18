@@ -60,9 +60,9 @@ from ..stages.stage5 import run_stage5
 from ..utils import path_is_within, summarize_task_errors
 from ..wikis import DEFAULT_WIKIS_DIR
 from .job_git import (
-    RESUME_GIT_TIMEOUT_SECONDS as RESUME_GIT_TIMEOUT_SECONDS,
     _COMMIT_HEX_RE as _COMMIT_HEX_RE,
     _MAX_REFERENCE_FILES as _MAX_REFERENCE_FILES,
+    RESUME_GIT_TIMEOUT_SECONDS as RESUME_GIT_TIMEOUT_SECONDS,
     JobConflictError as JobConflictError,
     JobValidationError as JobValidationError,
     _canonical_remote as _canonical_remote,

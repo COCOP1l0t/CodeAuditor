@@ -6,9 +6,9 @@ import os
 import shutil
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from collections.abc import Iterable
 
 from .db import DISCLOSURE_REVIEW_STATUSES
 from .retention import (

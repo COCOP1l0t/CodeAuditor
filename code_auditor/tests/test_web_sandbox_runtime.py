@@ -7,10 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from code_auditor.config import AuditConfig
-from code_auditor.sandbox_records import create_execution_directory, write_execution_record
 from code_auditor.runtime_capabilities import stage56_execution_capability
-from code_auditor.web import server
-from code_auditor.web import job as job_module
+from code_auditor.sandbox_records import (
+    create_execution_directory,
+    write_execution_record,
+)
+from code_auditor.web import job as job_module, server
 from code_auditor.web.job import AuditJob, AuditJobManager, AuditStartParams
 from code_auditor.web.settings import WebSettings
 

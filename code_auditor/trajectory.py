@@ -57,14 +57,30 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from collections.abc import Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from .logger import get_logger
+from .trajectory_validation import (
+    _AGENT_FIELDS as _AGENT_FIELDS,
+    _AGENT_ONLY_FIELDS as _AGENT_ONLY_FIELDS,
+    _FINAL_METRICS_FIELDS as _FINAL_METRICS_FIELDS,
+    _METRICS_FIELDS as _METRICS_FIELDS,
+    _REF_FIELDS as _REF_FIELDS,
+    _RESULT_FIELDS as _RESULT_FIELDS,
+    _ROOT_FIELDS as _ROOT_FIELDS,
+    _STEP_FIELDS as _STEP_FIELDS,
+    _STEP_SOURCES as _STEP_SOURCES,
+    _TOOL_CALL_FIELDS as _TOOL_CALL_FIELDS,
+    _is_number as _is_number,
+    _is_strict_int as _is_strict_int,
+    _unknown_fields as _unknown_fields,
+    validate_trajectory as validate_trajectory,
+)
 
 logger = get_logger("trajectory")
 
@@ -106,23 +122,6 @@ _CODEX_TOOL_ITEM_TYPES = frozenset(
         "webSearch",
         "collabAgentToolCall",
     }
-)
-
-from .trajectory_validation import (  # noqa: E402
-    _AGENT_FIELDS as _AGENT_FIELDS,
-    _AGENT_ONLY_FIELDS as _AGENT_ONLY_FIELDS,
-    _FINAL_METRICS_FIELDS as _FINAL_METRICS_FIELDS,
-    _METRICS_FIELDS as _METRICS_FIELDS,
-    _REF_FIELDS as _REF_FIELDS,
-    _RESULT_FIELDS as _RESULT_FIELDS,
-    _ROOT_FIELDS as _ROOT_FIELDS,
-    _STEP_FIELDS as _STEP_FIELDS,
-    _STEP_SOURCES as _STEP_SOURCES,
-    _TOOL_CALL_FIELDS as _TOOL_CALL_FIELDS,
-    _is_number as _is_number,
-    _is_strict_int as _is_strict_int,
-    _unknown_fields as _unknown_fields,
-    validate_trajectory as validate_trajectory,
 )
 
 

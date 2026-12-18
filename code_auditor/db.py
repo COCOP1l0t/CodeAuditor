@@ -13,52 +13,76 @@ the asyncio event loop.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
-import re
 import shutil
 import sqlite3
 import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 from .config import AuditConfig
-from .contracts import read_json_object
 from .db_constants import (
-    RUN_CANCELLED,
-    RUN_DONE,
-    RUN_FAILED,
-    RUN_IMPORTED,
-    RUN_KIND_AUDIT,
-    RUN_KIND_MAINTENANCE,
-    RUN_KINDS,
-    RUN_RUNNING,
-    RUN_STATUSES,
-    RUN_SUPERSEDED,
+    RUN_CANCELLED as RUN_CANCELLED,
+    RUN_DONE as RUN_DONE,
+    RUN_FAILED as RUN_FAILED,
+    RUN_IMPORTED as RUN_IMPORTED,
+    RUN_KIND_AUDIT as RUN_KIND_AUDIT,
+    RUN_KIND_MAINTENANCE as RUN_KIND_MAINTENANCE,
+    RUN_KINDS as RUN_KINDS,
+    RUN_RUNNING as RUN_RUNNING,
+    RUN_STATUSES as RUN_STATUSES,
+    RUN_SUPERSEDED as RUN_SUPERSEDED,
+)
+from .db_planner import _PlannerStoreMixin
+from .db_scan import (
+    _OUTPUT_DIR_DATE_RE as _OUTPUT_DIR_DATE_RE,
+    _VULN_ID_PATTERN as _VULN_ID_PATTERN,
+    _as_float as _as_float,
+    _as_list as _as_list,
+    _find_output_dirs as _find_output_dirs,
+    _has_local_disclosure_report as _has_local_disclosure_report,
+    _json_text as _json_text,
+    _loads_json_dict as _loads_json_dict,
+    _loads_json_list as _loads_json_list,
+    _lower as _lower,
+    _map_repo_target as _map_repo_target,
+    _parse_finding as _parse_finding,
+    _parse_output_dir_date as _parse_output_dir_date,
+    _parse_vuln as _parse_vuln,
+    _project_name_from_repo_url as _project_name_from_repo_url,
+    _prune_trajectory_refs as _prune_trajectory_refs,
+    _registered_stage5_report as _registered_stage5_report,
+    _retained_stage6_evidence as _retained_stage6_evidence,
+    _run_project as _run_project,
+    _stage5_terminal_paths as _stage5_terminal_paths,
+    _stage6_terminal_paths as _stage6_terminal_paths,
+    _terminal_paths as _terminal_paths,
+    _trajectory_ref_removed as _trajectory_ref_removed,
+    compute_target_key as compute_target_key,
+    scan_output_dir as scan_output_dir,
+)
+from .db_schema import (
+    _DISCLOSED_BUGS_V2_SCHEMA as _DISCLOSED_BUGS_V2_SCHEMA,
+    _OBSERVATIONS_EXTRA_COLUMNS as _OBSERVATIONS_EXTRA_COLUMNS,
+    _PLANNER_DECISIONS_EXTRA_COLUMNS as _PLANNER_DECISIONS_EXTRA_COLUMNS,
+    _RUN_EXTRA_COLUMNS as _RUN_EXTRA_COLUMNS,
+    _SCHEMA as _SCHEMA,
+    _WORK_EDGES_EXTRA_COLUMNS as _WORK_EDGES_EXTRA_COLUMNS,
+    _WORK_ITEMS_EXTRA_COLUMNS as _WORK_ITEMS_EXTRA_COLUMNS,
 )
 from .disclosures import build_dedupe_key, extract_email_subject
-from .layout import stage_dir
 from .logger import get_logger
-from .observations import compute_observation_id
 from .poc_artifacts import (
     ASAN_REPORT_FILENAME,
     TRIGGER_GRAPH_FILENAME,
-    load_asan_report,
-    load_trigger_graph,
     resolve_stage5_report_path,
-    stage5_vuln_id,
 )
 from .repos import DEFAULT_REPOS_DIR, capture_repo_identity, list_cloned_repos
-from .retention import RetentionError, load_retain_manifest
-from .reproduction_status import (
-    FAILED_STATUSES,
-    REPRODUCED_STATUSES,
-    read_reproduction_status,
-)
+from .reproduction_status import FAILED_STATUSES, REPRODUCED_STATUSES
 from .secret_cipher import (
     ENCRYPTED_PREFIX,
     SecretCipher,
@@ -74,7 +98,6 @@ DEFAULT_DB_PATH = os.path.join("~", ".code_auditor", "audits.db")
 
 _POC_BACKFILL_OUTPUT_SUFFIX = "-poc-backfill"
 _POC_BACKFILL_OUTPUT_LIKE = f"%{_POC_BACKFILL_OUTPUT_SUFFIX}"
-_VULN_ID_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 DISCLOSURE_REVIEW_STATUSES = {
     "unreviewed",
     "reported",
@@ -88,963 +111,9 @@ DISCLOSURE_REVIEW_STATUSES = {
 DISCLOSURE_TRASH_RETENTION_DAYS = 30
 DISCLOSURE_TRASH_RETENTION_SECONDS = DISCLOSURE_TRASH_RETENTION_DAYS * 86400
 logger = get_logger("db")
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS runs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    target TEXT NOT NULL,
-    output_dir TEXT NOT NULL,
-    wiki_path TEXT,
-    backend TEXT,
-    model TEXT,
-    max_parallel INTEGER,
-    target_au_count INTEGER,
-    full_analysis INTEGER NOT NULL DEFAULT 0,
-    log_level TEXT,
-    status TEXT NOT NULL,
-    run_kind TEXT NOT NULL DEFAULT 'audit',
-    error TEXT DEFAULT '',
-    started_at REAL,
-    ended_at REAL,
-    duration_seconds REAL NOT NULL DEFAULT 0,
-    active_started_at REAL,
-    duration_known INTEGER NOT NULL DEFAULT 1,
-    created_at REAL NOT NULL,
-    findings_count INTEGER DEFAULT 0,
-    vulns_count INTEGER DEFAULT 0,
-    pocs_reproduced_count INTEGER DEFAULT 0,
-    disclosures_count INTEGER DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS findings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    finding_key TEXT NOT NULL,
-    au_id TEXT,
-    title TEXT,
-    location TEXT,
-    vulnerability_class TEXT,
-    root_cause TEXT,
-    preliminary_severity TEXT,
-    raw_json TEXT NOT NULL,
-    UNIQUE(run_id, finding_key)
-);
-CREATE INDEX IF NOT EXISTS idx_findings_run ON findings(run_id);
-CREATE TABLE IF NOT EXISTS vulnerabilities (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    vuln_id TEXT NOT NULL,
-    severity TEXT,
-    cvss_score REAL,
-    title TEXT,
-    location TEXT,
-    trigger TEXT,
-    cwe_ids TEXT,
-    vulnerability_class TEXT,
-    entry_point TEXT,
-    sink TEXT,
-    propagation_chain TEXT,
-    neutralizing_checks TEXT,
-    prerequisites TEXT,
-    impact TEXT,
-    code_snippet TEXT,
-    dedupe_key TEXT,
-    raw_json TEXT NOT NULL,
-    UNIQUE(run_id, vuln_id)
-);
-CREATE INDEX IF NOT EXISTS idx_vulnerabilities_run ON vulnerabilities(run_id);
-CREATE INDEX IF NOT EXISTS idx_vulnerabilities_dedupe ON vulnerabilities(dedupe_key);
-CREATE TABLE IF NOT EXISTS pocs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    vuln_id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    report_path TEXT,
-    trigger_graph_path TEXT,
-    asan_report_path TEXT,
-    UNIQUE(run_id, vuln_id)
-);
-CREATE INDEX IF NOT EXISTS idx_pocs_run ON pocs(run_id);
-CREATE TABLE IF NOT EXISTS disclosures (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    vuln_id TEXT NOT NULL,
-    report_path TEXT,
-    email_path TEXT,
-    zip_path TEXT,
-    trigger_graph_path TEXT,
-    asan_report_path TEXT,
-    UNIQUE(run_id, vuln_id)
-);
-CREATE INDEX IF NOT EXISTS idx_disclosures_run ON disclosures(run_id);
-CREATE TABLE IF NOT EXISTS disclosed_bugs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project TEXT NOT NULL,
-    dedupe_key TEXT NOT NULL,
-    title TEXT,
-    location TEXT,
-    cwe TEXT,
-    vulnerability_class TEXT,
-    trigger TEXT,
-    summary TEXT,
-    repo_url TEXT,
-    audited_commit TEXT,
-    audit_finished_date TEXT,
-    model_backend TEXT,
-    review_status TEXT,
-    artifact_links TEXT NOT NULL DEFAULT '[]',
-    deleted_at REAL,
-    updated_at REAL,
-    UNIQUE(project, dedupe_key)
-);
-CREATE INDEX IF NOT EXISTS idx_disclosed_status ON disclosed_bugs(review_status);
-CREATE INDEX IF NOT EXISTS idx_disclosed_project ON disclosed_bugs(project);
-CREATE TABLE IF NOT EXISTS reproduction_runs (
-    job_key TEXT PRIMARY KEY,
-    disclosure_id INTEGER REFERENCES disclosed_bugs(id) ON DELETE SET NULL,
-    project TEXT NOT NULL,
-    dedupe_key TEXT NOT NULL,
-    source_run_id INTEGER,
-    source_vuln_id TEXT,
-    repo_url TEXT,
-    base_commit TEXT,
-    target_ref TEXT,
-    tested_commit TEXT,
-    state TEXT NOT NULL,
-    outcome TEXT,
-    disposition TEXT,
-    evidence_level TEXT,
-    summary TEXT,
-    source_analysis TEXT,
-    disclosure_update TEXT,
-    backend TEXT,
-    model TEXT,
-    sandbox_mode TEXT,
-    sandbox_runtime TEXT,
-    output_dir TEXT NOT NULL,
-    result_path TEXT,
-    assessment_path TEXT,
-    retest_report_path TEXT,
-    draft_path TEXT,
-    error TEXT DEFAULT '',
-    started_at REAL NOT NULL,
-    ended_at REAL,
-    applied_at REAL,
-    created_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_reproduction_disclosure
-    ON reproduction_runs(project, dedupe_key, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_reproduction_state
-    ON reproduction_runs(state, started_at DESC);
-CREATE TABLE IF NOT EXISTS cves (
-    cve_id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    year INTEGER NOT NULL,
-    cvss_score REAL,
-    severity TEXT,
-    project_url TEXT,
-    cve_url TEXT NOT NULL,
-    reference_links TEXT NOT NULL DEFAULT '[]',
-    updated_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_cves_project ON cves(project);
-CREATE TABLE IF NOT EXISTS cve_links (
-    cve_id TEXT NOT NULL REFERENCES cves(cve_id) ON DELETE CASCADE,
-    dedupe_key TEXT NOT NULL,
-    PRIMARY KEY(cve_id, dedupe_key)
-);
-CREATE INDEX IF NOT EXISTS idx_cve_links_dedupe ON cve_links(dedupe_key);
-CREATE TABLE IF NOT EXISTS analysis_units (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    au_id TEXT NOT NULL,
-    description TEXT,
-    files TEXT,
-    focus TEXT,
-    raw_json TEXT NOT NULL,
-    target_key TEXT DEFAULT '',
-    UNIQUE(run_id, au_id)
-);
-CREATE INDEX IF NOT EXISTS idx_analysis_units_run ON analysis_units(run_id);
-CREATE INDEX IF NOT EXISTS idx_analysis_units_target_key ON analysis_units(target_key);
-CREATE TABLE IF NOT EXISTS provider_settings (
-    backend TEXT PRIMARY KEY CHECK(backend IN ('claude', 'codex')),
-    mode TEXT NOT NULL DEFAULT 'local' CHECK(mode IN ('local', 'custom')),
-    base_url TEXT NOT NULL DEFAULT '',
-    api_key TEXT NOT NULL DEFAULT '',
-    model TEXT NOT NULL DEFAULT '',
-    updated_at REAL
-);
-CREATE TABLE IF NOT EXISTS intents (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    intent_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    stage INTEGER NOT NULL,
-    subject_type TEXT NOT NULL,
-    subject_id TEXT NOT NULL,
-    idempotency_key TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    created_by TEXT NOT NULL DEFAULT 'static',
-    created_at REAL NOT NULL,
-    UNIQUE(run_id, intent_id)
-);
-CREATE INDEX IF NOT EXISTS idx_intents_run ON intents(run_id);
-CREATE TABLE IF NOT EXISTS work_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    work_item_id TEXT NOT NULL,
-    intent_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    stage INTEGER NOT NULL,
-    subject_type TEXT NOT NULL,
-    subject_id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT '',
-    artifacts TEXT NOT NULL DEFAULT '[]',
-    error TEXT NOT NULL DEFAULT '',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    max_attempts INTEGER NOT NULL DEFAULT 2,
-    depends_on TEXT NOT NULL DEFAULT '[]',
-    assigned_intent_id TEXT,
-    last_report TEXT,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    UNIQUE(run_id, work_item_id)
-);
-CREATE INDEX IF NOT EXISTS idx_work_items_run ON work_items(run_id);
-CREATE TABLE IF NOT EXISTS planner_decisions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    decision_id TEXT NOT NULL,
-    intent_ids TEXT NOT NULL DEFAULT '[]',
-    reason TEXT NOT NULL DEFAULT '',
-    trigger TEXT,
-    rule TEXT,
-    suppressed TEXT NOT NULL DEFAULT '[]',
-    budget TEXT NOT NULL DEFAULT '{}',
-    created_at REAL NOT NULL,
-    UNIQUE(run_id, decision_id)
-);
-CREATE INDEX IF NOT EXISTS idx_planner_decisions_run ON planner_decisions(run_id);
-CREATE TABLE IF NOT EXISTS observations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    observation_id TEXT NOT NULL,
-    intent_id TEXT NOT NULL DEFAULT '',
-    subject_type TEXT NOT NULL DEFAULT '',
-    subject_id TEXT NOT NULL DEFAULT '',
-    kind TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    file_path TEXT NOT NULL DEFAULT '',
-    function_name TEXT,
-    lines TEXT,
-    conclusion TEXT NOT NULL DEFAULT '',
-    evidence TEXT NOT NULL DEFAULT '[]',
-    source_work_item TEXT,
-    created_at REAL NOT NULL,
-    UNIQUE(run_id, observation_id)
-);
-CREATE INDEX IF NOT EXISTS idx_observations_run ON observations(run_id);
-CREATE TABLE IF NOT EXISTS work_edges (
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    src_type TEXT NOT NULL DEFAULT '',
-    src_id TEXT NOT NULL,
-    dst_type TEXT NOT NULL DEFAULT '',
-    dst_id TEXT NOT NULL,
-    relation TEXT NOT NULL,
-    PRIMARY KEY(run_id, src_type, src_id, dst_type, dst_id, relation)
-);
-CREATE TABLE IF NOT EXISTS outbox_actions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    action_id TEXT NOT NULL,
-    work_item_id TEXT,
-    action_kind TEXT NOT NULL,
-    target TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'pending',
-    reviewer TEXT,
-    decision_note TEXT,
-    result TEXT,
-    error TEXT,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    UNIQUE(run_id, action_id)
-);
-CREATE INDEX IF NOT EXISTS idx_outbox_actions_run ON outbox_actions(run_id);
-CREATE INDEX IF NOT EXISTS idx_outbox_actions_run_status
-    ON outbox_actions(run_id, status);
-CREATE TABLE IF NOT EXISTS intent_metrics (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    intent_id TEXT NOT NULL,
-    work_item_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    stage INTEGER NOT NULL,
-    model TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    latency_ms REAL NOT NULL DEFAULT 0.0,
-    input_tokens INTEGER NOT NULL DEFAULT 0,
-    output_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd REAL NOT NULL DEFAULT 0.0,
-    created_at REAL NOT NULL,
-    UNIQUE(run_id, intent_id)
-);
-CREATE INDEX IF NOT EXISTS idx_intent_metrics_run ON intent_metrics(run_id);
-CREATE INDEX IF NOT EXISTS idx_intent_metrics_run_model
-    ON intent_metrics(run_id, model);
-"""
 
-_OUTPUT_DIR_DATE_RE = re.compile(r"audit-output-(\d{4})(\d{2})(\d{2})")
 
-
-def _find_output_dirs(root: str) -> list[str]:
-    """Locate ``audit-output-*`` directories below ``root`` (any depth)."""
-    found: list[str] = []
-    for dirpath, dirnames, _filenames in os.walk(root):
-        for name in dirnames:
-            if not name.startswith("audit-output"):
-                continue
-            candidate = os.path.join(dirpath, name)
-            # A symlink named ``audit-output-*`` resolves outside the results
-            # root during import, letting a crafted entry register an
-            # arbitrary directory as a run's output_dir. Ignore linked
-            # directories entirely (os.walk already does not descend them).
-            if os.path.islink(candidate):
-                continue
-            found.append(candidate)
-        # Never descend into output directories or git internals.
-        dirnames[:] = [
-            d for d in dirnames if not d.startswith("audit-output") and d != ".git"
-        ]
-    return sorted(found)
-
-
-def _map_repo_target(output_dir: str, cloned: list[dict[str, str]]) -> str:
-    """Map an output directory to a cloned repo path when names match."""
-    project = os.path.basename(os.path.dirname(output_dir))
-    for repo in cloned:
-        if repo["name"] == project or os.path.basename(repo["path"]) == project:
-            return repo["path"]
-    return os.path.dirname(output_dir)
-
-
-def _parse_output_dir_date(name: str) -> float | None:
-    match = _OUTPUT_DIR_DATE_RE.search(name)
-    if not match:
-        return None
-    try:
-        return datetime(
-            int(match.group(1)), int(match.group(2)), int(match.group(3))
-        ).timestamp()
-    except ValueError:
-        return None
-
-
-# Extra run columns added after the initial schema; migrated via
-# ALTER TABLE in AuditStore._init_schema for existing databases.
-_RUN_EXTRA_COLUMNS = {
-    "repo_name": "\"repo_name\" TEXT DEFAULT ''",
-    "repo_url": "\"repo_url\" TEXT DEFAULT ''",
-    "branch": "\"branch\" TEXT DEFAULT ''",
-    "commit": "\"commit\" TEXT DEFAULT ''",
-    "dirty": '"dirty" INTEGER DEFAULT 0',
-    "submodules": "\"submodules\" TEXT DEFAULT '[]'",
-    "target_key": "\"target_key\" TEXT DEFAULT ''",
-    "backends_used": "\"backends_used\" TEXT DEFAULT '[]'",
-    "models_used": "\"models_used\" TEXT DEFAULT '[]'",
-    "usage_stats": "\"usage_stats\" TEXT DEFAULT '{}'",
-    "duration_seconds": '"duration_seconds" REAL NOT NULL DEFAULT 0',
-    "active_started_at": '"active_started_at" REAL',
-    "duration_known": '"duration_known" INTEGER NOT NULL DEFAULT 1',
-    "run_kind": "\"run_kind\" TEXT NOT NULL DEFAULT 'audit'",
-    "full_analysis": '"full_analysis" INTEGER NOT NULL DEFAULT 0',
-    # A terminal maintenance run may carry a non-fatal cleanup note. Keep it
-    # separate from ``error`` so the History badge does not report a completed
-    # batch as ``done ⚠`` while retaining the diagnostic for the detail view.
-    "warning": "\"warning\" TEXT DEFAULT ''",
-}
-
-_WORK_ITEMS_EXTRA_COLUMNS = {
-    "attempts": '"attempts" INTEGER NOT NULL DEFAULT 0',
-    "max_attempts": '"max_attempts" INTEGER NOT NULL DEFAULT 2',
-    "depends_on": "\"depends_on\" TEXT NOT NULL DEFAULT '[]'",
-    "assigned_intent_id": '"assigned_intent_id" TEXT',
-    "last_report": '"last_report" TEXT',
-}
-
-_PLANNER_DECISIONS_EXTRA_COLUMNS = {
-    "trigger": '"trigger" TEXT',
-    "rule": '"rule" TEXT',
-    "suppressed": "\"suppressed\" TEXT NOT NULL DEFAULT '[]'",
-    "budget": "\"budget\" TEXT NOT NULL DEFAULT '{}'",
-}
-
-_OBSERVATIONS_EXTRA_COLUMNS = {
-    "file_path": "\"file_path\" TEXT NOT NULL DEFAULT ''",
-    "function_name": '"function_name" TEXT',
-    "lines": '"lines" TEXT',
-    "conclusion": "\"conclusion\" TEXT NOT NULL DEFAULT ''",
-    "evidence": "\"evidence\" TEXT NOT NULL DEFAULT '[]'",
-    "source_work_item": '"source_work_item" TEXT',
-}
-
-_WORK_EDGES_EXTRA_COLUMNS = {
-    "src_type": "\"src_type\" TEXT NOT NULL DEFAULT ''",
-    "dst_type": "\"dst_type\" TEXT NOT NULL DEFAULT ''",
-}
-
-_DISCLOSED_BUGS_V2_SCHEMA = """
-CREATE TABLE disclosed_bugs_v2 (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project TEXT NOT NULL,
-    dedupe_key TEXT NOT NULL,
-    title TEXT,
-    location TEXT,
-    cwe TEXT,
-    vulnerability_class TEXT,
-    trigger TEXT,
-    summary TEXT,
-    repo_url TEXT,
-    audited_commit TEXT,
-    audit_finished_date TEXT,
-    model_backend TEXT,
-    review_status TEXT,
-    artifact_links TEXT NOT NULL DEFAULT '[]',
-    deleted_at REAL,
-    updated_at REAL,
-    UNIQUE(project, dedupe_key)
-)
-"""
-
-
-def compute_target_key(identity: dict) -> str:
-    """Stable key for (repo name, commit, submodule commits)."""
-    commit = identity.get("commit") or ""
-    if not commit:
-        return ""
-    payload = {
-        "repo": identity.get("repo_name") or "",
-        "commit": commit,
-        "submodules": sorted(
-            (s.get("path", ""), s.get("commit", ""))
-            for s in identity.get("submodules") or []
-        ),
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
-
-
-def _as_list(value: Any) -> list[str]:
-    """Normalize a str-or-list field to a list of strings."""
-    if value is None:
-        return []
-    if isinstance(value, list):
-        return [str(v) for v in value]
-    return [str(value)]
-
-
-def _json_text(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def _as_float(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _lower(value: Any) -> str:
-    return str(value).strip().lower() if value else ""
-
-
-def _project_name_from_repo_url(repo_url: str, fallback: str) -> str:
-    normalized = repo_url.strip().removesuffix(".git").rstrip("/")
-    if normalized:
-        name = normalized.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
-        if re.fullmatch(r"[A-Za-z0-9._-]+", name):
-            return name
-    return fallback
-
-
-def _run_project(run: Mapping[str, Any] | sqlite3.Row) -> str:
-    """Return the Disclosure project identity used when a Run was synced."""
-    if isinstance(run, sqlite3.Row):
-        keys = set(run.keys())
-        repo_name = run["repo_name"] if "repo_name" in keys else None
-        target = run["target"] if "target" in keys else None
-        output_dir = run["output_dir"] if "output_dir" in keys else None
-        repo_url = run["repo_url"] if "repo_url" in keys else None
-    else:
-        repo_name = run.get("repo_name")
-        target = run.get("target")
-        output_dir = run.get("output_dir")
-        repo_url = run.get("repo_url")
-    fallback = str(repo_name or "") or os.path.basename(
-        os.path.realpath(str(target or output_dir or ""))
-    )
-    return _project_name_from_repo_url(str(repo_url or ""), fallback)
-
-
-def _has_local_disclosure_report(artifacts: list[dict[str, Any]]) -> bool:
-    return any(
-        isinstance(artifact, dict)
-        and artifact.get("label") == "Stage 6 Report"
-        and os.path.isfile(str(artifact.get("path") or ""))
-        for artifact in artifacts
-    )
-
-
-def _stage5_terminal_paths(
-    artifacts: list[dict[str, Any]],
-    *,
-    root: str | None = None,
-) -> tuple[str, str, str, str] | None:
-    """Resolve a registered Stage 5 report to its output and PoC directories."""
-    for artifact in artifacts:
-        if not isinstance(artifact, dict) or artifact.get("label") != "Stage 5 Report":
-            continue
-        path = artifact.get("path")
-        if not isinstance(path, str) or not path:
-            continue
-        report_file = os.path.realpath(os.path.expanduser(path))
-        if root and not path_is_within(report_file, root):
-            continue
-        poc_dir = os.path.dirname(report_file)
-        stage5_dir = os.path.dirname(poc_dir)
-        vuln_id = os.path.basename(poc_dir)
-        if (
-            os.path.basename(stage5_dir) != "stage5-pocs"
-            or stage5_vuln_id(vuln_id) is None
-            or not os.path.isfile(report_file)
-        ):
-            continue
-        return os.path.dirname(stage5_dir), poc_dir, report_file, vuln_id
-    return None
-
-
-def _registered_stage5_report(output_dir: str, report_value: object) -> str | None:
-    """Resolve a reproduced PoC report only when it is still on disk."""
-    return resolve_stage5_report_path(output_dir, report_value)
-
-
-def _stage6_terminal_paths(
-    artifacts: list[dict[str, Any]],
-    *,
-    root: str | None = None,
-) -> tuple[str, str, str, str] | None:
-    """Resolve a retained Stage 6 reproducer to its disclosure directory."""
-    for artifact in artifacts:
-        if not isinstance(artifact, dict) or artifact.get("label") != "Stage 6 Report":
-            continue
-        path = artifact.get("path")
-        if not isinstance(path, str) or not path:
-            continue
-        report_file = os.path.realpath(os.path.expanduser(path))
-        if root and not path_is_within(report_file, root):
-            continue
-        disclosure_dir = os.path.dirname(report_file)
-        vuln_dir = os.path.dirname(disclosure_dir)
-        stage6_dir = os.path.dirname(vuln_dir)
-        vuln_id = os.path.basename(vuln_dir)
-        if (
-            os.path.basename(disclosure_dir) != "disclosure"
-            or os.path.basename(stage6_dir) != "stage6-disclosures"
-            or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", vuln_id) is None
-            or not os.path.isfile(report_file)
-        ):
-            continue
-        relative_report = Path(report_file).relative_to(disclosure_dir).as_posix()
-        try:
-            manifest = load_retain_manifest(
-                disclosure_dir,
-                required_paths=[relative_report],
-            )
-        except RetentionError:
-            continue
-        entrypoint = os.path.realpath(os.path.join(disclosure_dir, manifest.entrypoint))
-        if not path_is_within(entrypoint, disclosure_dir) or not os.path.isfile(
-            entrypoint
-        ):
-            continue
-        return os.path.dirname(stage6_dir), disclosure_dir, report_file, vuln_id
-    return None
-
-
-def _terminal_paths(
-    artifacts: list[dict[str, Any]],
-    *,
-    root: str | None = None,
-) -> tuple[str, str, str, str] | None:
-    """Prefer a portable Stage 6 reproducer, with legacy Stage 5 fallback."""
-    return _stage6_terminal_paths(artifacts, root=root) or _stage5_terminal_paths(
-        artifacts, root=root
-    )
-
-
-def _retained_stage6_evidence(
-    disclosure_dir: Path,
-    vuln_id: str,
-) -> tuple[str, str]:
-    """Return only manifest-retained, validated Stage 6 runtime evidence."""
-    try:
-        manifest = load_retain_manifest(disclosure_dir)
-    except RetentionError:
-        return "", ""
-
-    evidence_paths = {
-        retained.path for retained in manifest.files if retained.role == "evidence"
-    }
-
-    trigger_graph_path = ""
-    if TRIGGER_GRAPH_FILENAME in evidence_paths:
-        graph = disclosure_dir / TRIGGER_GRAPH_FILENAME
-        _, graph_errors = load_trigger_graph(str(graph), expected_finding_id=vuln_id)
-        if graph_errors:
-            logger.warning(
-                "Ignoring invalid retained Stage 6 trigger graph %s: %s",
-                graph,
-                "; ".join(graph_errors),
-            )
-        else:
-            trigger_graph_path = str(graph)
-
-    asan_report_path = ""
-    if ASAN_REPORT_FILENAME in evidence_paths:
-        asan = disclosure_dir / ASAN_REPORT_FILENAME
-        _, asan_errors = load_asan_report(str(asan))
-        if asan_errors:
-            logger.warning(
-                "Ignoring invalid retained Stage 6 ASan report %s: %s",
-                asan,
-                "; ".join(asan_errors),
-            )
-        else:
-            asan_report_path = str(asan)
-
-    return trigger_graph_path, asan_report_path
-
-
-def _parse_finding(path: Path) -> dict[str, Any] | None:
-    try:
-        data = read_json_object(path)
-    except ValueError:
-        return None
-    finding_key = path.stem
-    au_id = finding_key.split("-F-")[0] if "-F-" in finding_key else ""
-    return {
-        "finding_key": finding_key,
-        "au_id": au_id,
-        "title": data.get("title") or "",
-        "location": data.get("location") or "",
-        "vulnerability_class": _json_text(_as_list(data.get("vulnerability_class"))),
-        "root_cause": data.get("root_cause") or "",
-        "preliminary_severity": _lower(data.get("preliminary_severity")),
-        "raw_json": _json_text(data),
-    }
-
-
-def _parse_vuln(path: Path, repo_url: str = "") -> dict[str, Any] | None:
-    try:
-        data = read_json_object(path)
-    except ValueError:
-        return None
-    trace = data.get("data_flow_trace")
-    trace = trace if isinstance(trace, dict) else {}
-    try:
-        dedupe_key = build_dedupe_key(data, repo_url=repo_url)
-    except Exception:
-        dedupe_key = ""
-    return {
-        "vuln_id": str(data.get("id") or path.stem),
-        "severity": _lower(data.get("severity")),
-        "cvss_score": _as_float(data.get("cvss_score")),
-        "title": data.get("title") or "",
-        "location": data.get("location") or "",
-        "trigger": data.get("trigger") or "",
-        "cwe_ids": _json_text(_as_list(data.get("cwe_id") or data.get("cwe"))),
-        "vulnerability_class": _json_text(_as_list(data.get("vulnerability_class"))),
-        "entry_point": trace.get("entry_point") or "",
-        "sink": trace.get("sink") or "",
-        "propagation_chain": _json_text(_as_list(trace.get("propagation_chain"))),
-        "neutralizing_checks": trace.get("neutralizing_checks") or "",
-        "prerequisites": data.get("prerequisites") or "",
-        "impact": data.get("impact") or "",
-        "code_snippet": data.get("code_snippet") or "",
-        "dedupe_key": dedupe_key,
-        "raw_json": _json_text(data),
-    }
-
-
-def scan_output_dir(
-    output_dir: str, repo_url: str = ""
-) -> dict[str, Any]:
-    """Parse stage 2-6 artifacts under an output directory.
-
-    ``unreadable_keys`` records artifacts that exist on disk but could not be
-    parsed (for example a half-written Stage 4 file). Callers must not treat
-    them as deleted.
-    """
-    base = Path(output_dir)
-    result: dict[str, Any] = {
-        "analysis_units": [],
-        "findings": [],
-        "vulnerabilities": [],
-        "pocs": [],
-        "disclosures": [],
-        "unreadable_keys": {
-            "analysis_units": [],
-            "findings": [],
-            "vulnerabilities": [],
-        },
-    }
-    if not base.is_dir():
-        return result
-
-    aus_dir = Path(stage_dir(str(base), 2))
-    if aus_dir.is_dir():
-        for path in sorted(aus_dir.glob("AU-*.json")):
-            try:
-                data = read_json_object(path)
-            except ValueError:
-                result["unreadable_keys"]["analysis_units"].append(path.stem)
-                continue
-            result["analysis_units"].append(
-                {
-                    "au_id": path.stem,
-                    "description": data.get("description") or "",
-                    "files": _json_text(_as_list(data.get("files"))),
-                    "focus": data.get("focus") or "",
-                    "raw_json": _json_text(data),
-                }
-            )
-
-    findings_dir = Path(stage_dir(str(base), 3))
-    for path in sorted(findings_dir.glob("*.json")) if findings_dir.is_dir() else []:
-        finding = _parse_finding(path)
-        if finding:
-            result["findings"].append(finding)
-        else:
-            result["unreadable_keys"]["findings"].append(path.stem)
-
-    vuln_dir = Path(stage_dir(str(base), 4))
-    if vuln_dir.is_dir():
-        for path in sorted(vuln_dir.glob("*.json")):
-            if path.name == "semantic-dedupe.json" or path.parent.name == "_pending":
-                continue
-            vuln = _parse_vuln(path, repo_url)
-            if vuln:
-                result["vulnerabilities"].append(vuln)
-            else:
-                result["unreadable_keys"]["vulnerabilities"].append(path.stem)
-
-    pocs_dir = Path(stage_dir(str(base), 5))
-    if pocs_dir.is_dir():
-        scanned_vuln_ids: set[str] = set()
-        for report in sorted(pocs_dir.glob("*/report.md")):
-            vuln_id = report.parent.name
-            if vuln_id.endswith("_fp"):
-                vuln_id = vuln_id[: -len("_fp")]
-            scanned_vuln_ids.add(vuln_id)
-            status = read_reproduction_status(str(report)) or "unknown"
-            # The directory suffix is the stage contract for a failed or
-            # otherwise non-actionable reproduction.  Normalize stale agent
-            # prose (for example, ``partially-reproduced``) so maintenance
-            # backfills do not retry the same failed candidate indefinitely.
-            if report.parent.name.endswith("_fp"):
-                status = "false-positive"
-            trigger_graph = report.parent / TRIGGER_GRAPH_FILENAME
-            trigger_graph_path = ""
-            if trigger_graph.is_file():
-                _, graph_errors = load_trigger_graph(
-                    str(trigger_graph), expected_finding_id=vuln_id
-                )
-                if graph_errors:
-                    logger.warning(
-                        "Ignoring invalid Stage 5 trigger graph %s: %s",
-                        trigger_graph,
-                        "; ".join(graph_errors),
-                    )
-                else:
-                    trigger_graph_path = trigger_graph.relative_to(base).as_posix()
-            asan_report = report.parent / ASAN_REPORT_FILENAME
-            asan_report_path = ""
-            if asan_report.is_file():
-                _, asan_errors = load_asan_report(str(asan_report))
-                if asan_errors:
-                    logger.warning(
-                        "Ignoring invalid Stage 5 ASan report %s: %s",
-                        asan_report,
-                        "; ".join(asan_errors),
-                    )
-                else:
-                    asan_report_path = asan_report.relative_to(base).as_posix()
-            result["pocs"].append(
-                {
-                    "vuln_id": vuln_id,
-                    "status": status,
-                    "report_path": report.relative_to(base).as_posix(),
-                    "trigger_graph_path": trigger_graph_path,
-                    "asan_report_path": asan_report_path,
-                }
-            )
-        # PoC tasks whose agent died before writing a report (e.g. API quota
-        # exhaustion) leave a directory without report.md. Record them as
-        # errors so History shows the gap instead of hiding it.
-        for entry in sorted(pocs_dir.iterdir()):
-            if not entry.is_dir() or (entry / "report.md").is_file():
-                continue
-            vuln_id = entry.name
-            if vuln_id.endswith("_fp"):
-                vuln_id = vuln_id[: -len("_fp")]
-            if (
-                vuln_id in scanned_vuln_ids
-                or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", vuln_id) is None
-            ):
-                continue
-            result["pocs"].append(
-                {
-                    "vuln_id": vuln_id,
-                    "status": "error",
-                    "report_path": "",
-                    "trigger_graph_path": "",
-                    "asan_report_path": "",
-                }
-            )
-
-    disclosures_dir = Path(stage_dir(str(base), 6))
-    if disclosures_dir.is_dir():
-        for entry in sorted(disclosures_dir.iterdir()):
-            disclosure = entry / "disclosure"
-            if not entry.is_dir() or not disclosure.is_dir():
-                continue
-
-            def _rel(name: str, *, _disclosure: Path = disclosure) -> str:
-                p = _disclosure / name
-                return p.relative_to(base).as_posix() if p.is_file() else ""
-
-            trigger_graph_path, asan_report_path = _retained_stage6_evidence(
-                disclosure, entry.name
-            )
-
-            result["disclosures"].append(
-                {
-                    "vuln_id": entry.name,
-                    "report_path": _rel("report.md"),
-                    "email_path": _rel("email.txt"),
-                    "zip_path": _rel("disclosure.zip"),
-                    "trigger_graph_path": (
-                        Path(trigger_graph_path).relative_to(base).as_posix()
-                        if trigger_graph_path
-                        else ""
-                    ),
-                    "asan_report_path": (
-                        Path(asan_report_path).relative_to(base).as_posix()
-                        if asan_report_path
-                        else ""
-                    ),
-                }
-            )
-
-    return result
-
-
-def _trajectory_ref_removed(
-    path_value: object,
-    prefixes: set[str],
-    files: set[str],
-) -> bool:
-    """Return whether a ``subagent_trajectory_ref`` points at purged evidence."""
-    if not isinstance(path_value, str) or not path_value:
-        return False
-    relative = path_value.replace("\\", "/")
-    if relative in files:
-        return True
-    return any(relative == prefix or relative.startswith(prefix + "/") for prefix in prefixes)
-
-
-def _prune_trajectory_refs(
-    output_dir: str,
-    prefixes: set[str],
-    files: set[str],
-) -> int:
-    """Remove delegations to purged PoC/Disclosure artifacts from a run's ATIF.
-
-    The run-level document is the index of child trajectories. Deleting the
-    Stage 5/6 evidence without updating it would leave dangling references, so
-    the matching delegation steps are dropped and ``total_steps`` is refreshed.
-    """
-    from .trajectory import TrajectoryRecorder
-
-    root_path = Path(output_dir) / "trajectories" / "trajectory.json"
-    if not root_path.is_file():
-        return 0
-    try:
-        recorder = TrajectoryRecorder.load(root_path, redact=False)
-    except Exception:  # pragma: no cover - defensive
-        logger.exception("Could not read run trajectory %s", root_path)
-        return 0
-    if recorder is None:
-        return 0
-    removed = 0
-    kept_steps: list[dict[str, Any]] = []
-    for step in recorder.steps:
-        observation = step.get("observation")
-        results = observation.get("results") if isinstance(observation, dict) else None
-        if isinstance(results, list) and results:
-            kept_results: list[dict[str, Any]] = []
-            for result in results:
-                if not isinstance(result, dict):
-                    kept_results.append(result)
-                    continue
-                refs = result.get("subagent_trajectory_ref")
-                if isinstance(refs, list) and refs:
-                    kept_refs = [
-                        ref
-                        for ref in refs
-                        if not _trajectory_ref_removed(
-                            ref.get("trajectory_path") if isinstance(ref, dict) else None,
-                            prefixes,
-                            files,
-                        )
-                    ]
-                    removed += len(refs) - len(kept_refs)
-                    if kept_refs:
-                        kept_results.append({**result, "subagent_trajectory_ref": kept_refs})
-                        continue
-                    if result.get("content") or result.get("extra"):
-                        kept_results.append(
-                            {key: value for key, value in result.items() if key != "subagent_trajectory_ref"}
-                        )
-                        continue
-                    continue
-                kept_results.append(result)
-            if kept_results:
-                step["observation"] = {"results": kept_results}
-                kept_steps.append(step)
-                continue
-            if step.get("message") or not step.get("extra", {}).get("label"):
-                step.pop("observation", None)
-                kept_steps.append(step)
-            continue
-        kept_steps.append(step)
-    if not removed:
-        return 0
-    recorder.steps = kept_steps
-    metrics = recorder.final_metrics if isinstance(recorder.final_metrics, dict) else {}
-    recorder.final_metrics = {**metrics, "total_steps": len(kept_steps)}
-    try:
-        recorder.write(root_path)
-    except Exception:  # pragma: no cover - defensive
-        logger.exception("Could not update run trajectory %s", root_path)
-        return 0
-    logger.info(
-        "Removed %d purged trajectory reference(s) from %s.", removed, root_path
-    )
-    return removed
-
-
-class AuditStore:
+class AuditStore(_PlannerStoreMixin):
     def __init__(
         self,
         db_path: str = DEFAULT_DB_PATH,
@@ -1500,6 +569,22 @@ class AuditStore:
             stage_dirname="stage5-pocs",
         )
 
+    @staticmethod
+    def _restore_quarantined_paths(
+        quarantined: list[tuple[str, str]],
+        context_label: str,
+    ) -> None:
+        for artifact_dir, quarantine in reversed(quarantined):
+            try:
+                if os.path.lexists(quarantine) and not os.path.lexists(artifact_dir):
+                    os.replace(quarantine, artifact_dir)
+            except OSError:
+                logger.exception(
+                    "Could not restore Disclosure artifact after %s failed: %s",
+                    context_label,
+                    artifact_dir,
+                )
+
     def _purge_expired_disclosures(
         self,
         conn: sqlite3.Connection,
@@ -1533,16 +618,14 @@ class AuditStore:
             WHERE output_dir IS NOT NULL AND output_dir != ''
             """
         ).fetchall():
-            stage6_dir = os.path.join(
-                os.path.realpath(os.path.expanduser(str(row["output_dir"]))),
-                "stage6-disclosures",
-            )
-            stage5_dir = os.path.join(
-                os.path.realpath(os.path.expanduser(str(row["output_dir"]))),
-                "stage5-pocs",
-            )
-            registered_stage6_runs.setdefault(stage6_dir, []).append(int(row["id"]))
-            registered_stage5_runs.setdefault(stage5_dir, []).append(int(row["id"]))
+            output_root = os.path.realpath(os.path.expanduser(str(row["output_dir"])))
+            run_id = int(row["id"])
+            registered_stage6_runs.setdefault(
+                os.path.join(output_root, "stage6-disclosures"), []
+            ).append(run_id)
+            registered_stage5_runs.setdefault(
+                os.path.join(output_root, "stage5-pocs"), []
+            ).append(run_id)
         registered_stage6_dirs = set(registered_stage6_runs)
         registered_stage5_dirs = set(registered_stage5_runs)
         protected_disclosure_dirs: set[str] = set()
@@ -1636,18 +719,7 @@ class AuditStore:
                 os.replace(artifact_dir, quarantine)
                 quarantined.append((artifact_dir, quarantine))
         except OSError as exc:
-            for artifact_dir, quarantine in reversed(quarantined):
-                try:
-                    if os.path.lexists(quarantine) and not os.path.lexists(
-                        artifact_dir
-                    ):
-                        os.replace(quarantine, artifact_dir)
-                except OSError:
-                    logger.exception(
-                        "Could not restore Disclosure artifact after cleanup staging "
-                        "failed: %s",
-                        artifact_dir,
-                    )
+            self._restore_quarantined_paths(quarantined, "cleanup staging")
             logger.warning(
                 "Retaining %d expired Disclosure record(s) because artifact cleanup "
                 "could not be staged: %s",
@@ -1710,18 +782,7 @@ class AuditStore:
             conn.commit()
         except BaseException:
             conn.rollback()
-            for artifact_dir, quarantine in reversed(quarantined):
-                try:
-                    if os.path.lexists(quarantine) and not os.path.lexists(
-                        artifact_dir
-                    ):
-                        os.replace(quarantine, artifact_dir)
-                except OSError:
-                    logger.exception(
-                        "Could not restore Disclosure artifact after database cleanup "
-                        "failed: %s",
-                        artifact_dir,
-                    )
+            self._restore_quarantined_paths(quarantined, "database cleanup")
             raise
 
         for output_dir, (prefixes, files) in trajectory_cleanup.items():
@@ -3031,6 +2092,9 @@ class AuditStore:
                     path = (path if path.is_absolute() else root / path).resolve()
                     if path.is_relative_to(root) and path.is_file():
                         retained_success = True
+                        break
+                if retained_success:
+                    break
             if retained_success:
                 continue
             note = (
@@ -3102,20 +2166,9 @@ class AuditStore:
                 for label, artifact_path in stage_artifacts
                 if artifact_path
             ]
-            try:
-                finding = json.loads(row["raw_json"] or "{}")
-            except (json.JSONDecodeError, TypeError):
-                finding = {}
-            if not isinstance(finding, dict):
-                finding = {}
-            try:
-                cwe_values = json.loads(row["cwe_ids"] or "[]")
-            except (json.JSONDecodeError, TypeError):
-                cwe_values = []
-            try:
-                class_values = json.loads(row["vulnerability_class"] or "[]")
-            except (json.JSONDecodeError, TypeError):
-                class_values = []
+            finding = _loads_json_dict(row["raw_json"])
+            cwe_values = _loads_json_list(row["cwe_ids"])
+            class_values = _loads_json_list(row["vulnerability_class"])
             project_fallback = row["repo_name"] or os.path.basename(
                 os.path.realpath(row["target"] or output_root)
             )
@@ -3128,12 +2181,9 @@ class AuditStore:
                 "SELECT artifact_links FROM disclosed_bugs WHERE project = ? AND dedupe_key = ?",
                 (project, row["dedupe_key"]),
             ).fetchone()
-            try:
-                supplements = (
-                    json.loads(previous["artifact_links"] or "[]") if previous else []
-                )
-            except (json.JSONDecodeError, TypeError):
-                supplements = []
+            supplements = _loads_json_list(
+                previous["artifact_links"] if previous else "[]"
+            )
             stage_labels = {label for label, _ in stage_artifacts}
             known_paths = {artifact["path"] for artifact in artifacts}
             for attachment in supplements if isinstance(supplements, list) else []:
@@ -3619,6 +2669,52 @@ class AuditStore:
                 return os.path.dirname(path)
         return ""
 
+    @staticmethod
+    def _batch_disclosure_reproduction_sources(
+        conn: sqlite3.Connection,
+        identities: Iterable[tuple[str, str]],
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Resolve reproduction source rows for many disclosures in batched SQL queries."""
+        wanted = set(identities)
+        dedupe_keys = sorted({key for _project, key in wanted if key})
+        if not dedupe_keys:
+            return {}
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        chunk_size = 500
+        for start in range(0, len(dedupe_keys), chunk_size):
+            chunk = dedupe_keys[start : start + chunk_size]
+            placeholders = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"""
+                SELECT v.dedupe_key, v.run_id, v.vuln_id, v.severity, v.cvss_score,
+                       v.title, v.location, v.raw_json, r.repo_name, r.repo_url,
+                       r.branch, r."commit", r.target, r.output_dir, r.wiki_path,
+                       p.status AS poc_status, p.report_path AS poc_report_path
+                FROM vulnerabilities v
+                JOIN runs r ON r.id = v.run_id
+                LEFT JOIN pocs p
+                  ON p.run_id = v.run_id AND p.vuln_id = v.vuln_id
+                WHERE v.dedupe_key IN ({placeholders})
+                ORDER BY CASE WHEN p.status = 'reproduced' THEN 0 ELSE 1 END,
+                         r.id DESC
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                identity = (_run_project(row), str(row["dedupe_key"] or ""))
+                if identity in wanted:
+                    grouped.setdefault(identity, []).append(dict(row))
+
+        resolved: dict[tuple[str, str], dict[str, Any]] = {}
+        for identity, rows in grouped.items():
+            chosen = next(
+                (r for r in rows if os.path.isdir(str(r.get("target") or ""))),
+                rows[0],
+            )
+            chosen.pop("dedupe_key", None)
+            resolved[identity] = chosen
+        return resolved
+
     def list_reproduction_candidates(self) -> list[dict]:
         """List active Disclosure records that can be retested on remote HEAD."""
         latest: dict[tuple[str, str], dict] = {}
@@ -3633,13 +2729,20 @@ class AuditStore:
                 ORDER BY project, audit_finished_date DESC, id
                 """
             ).fetchall()
+            sources_by_identity = self._batch_disclosure_reproduction_sources(
+                conn,
+                (
+                    (str(d["project"] or ""), str(d["dedupe_key"] or ""))
+                    for d in disclosures
+                ),
+            )
             for disclosure in disclosures:
                 item = dict(disclosure)
-                source = self._disclosure_reproduction_source(
-                    conn,
-                    str(item.get("dedupe_key") or ""),
+                identity = (
                     str(item.get("project") or ""),
+                    str(item.get("dedupe_key") or ""),
                 )
+                source = sources_by_identity.get(identity)
                 if source:
                     item.update(source)
                 item["source_run_id"] = source.get("run_id") if source else None
@@ -4159,835 +3262,6 @@ class AuditStore:
             )
         return len(aus)
 
-    # ── Planner journal ────────────────────────────────────────────────
-
-    def record_planner_intent(self, run_id: int, record: Mapping[str, Any]) -> None:
-        """Insert or refresh one planner intent; re-emission is idempotent."""
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO intents (
-                    run_id, intent_id, kind, stage, subject_type, subject_id,
-                    idempotency_key, payload, created_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id, intent_id) DO UPDATE SET
-                    kind = excluded.kind,
-                    stage = excluded.stage,
-                    subject_type = excluded.subject_type,
-                    subject_id = excluded.subject_id,
-                    idempotency_key = excluded.idempotency_key,
-                    payload = excluded.payload,
-                    created_by = excluded.created_by
-                """,
-                (
-                    run_id,
-                    str(record["intent_id"]),
-                    str(record["kind"]),
-                    int(record["stage"]),
-                    str(record["subject_type"]),
-                    str(record["subject_id"]),
-                    str(record["idempotency_key"]),
-                    json.dumps(
-                        record.get("payload") or {}, ensure_ascii=False, sort_keys=True
-                    ),
-                    str(record.get("created_by") or "static"),
-                    time.time(),
-                ),
-            )
-
-    def record_planner_decision(
-        self,
-        run_id: int,
-        record: Mapping[str, Any],
-        *,
-        trigger: Any = None,
-        rule: str | None = None,
-        suppressed: Iterable[Any] | None = None,
-        budget: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Insert or refresh one planner decision keyed by its decision id."""
-        trigger_val = trigger if trigger is not None else record.get("trigger")
-        if trigger_val is None:
-            trigger_sql = None
-        elif isinstance(trigger_val, str):
-            trigger_sql = trigger_val
-        else:
-            trigger_sql = json.dumps(trigger_val, ensure_ascii=False, sort_keys=True)
-
-        rule_val = rule if rule is not None else record.get("rule")
-        rule_sql = str(rule_val) if rule_val is not None else None
-
-        suppressed_val = (
-            list(suppressed)
-            if suppressed is not None
-            else list(record.get("suppressed") or [])
-        )
-        budget_raw = (
-            budget
-            if budget is not None
-            else (
-                record.get("budget")
-                if record.get("budget") is not None
-                else record.get("budget_snapshot")
-            )
-        )
-        budget_val = dict(budget_raw) if isinstance(budget_raw, Mapping) else {}
-
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO planner_decisions (
-                    run_id, decision_id, intent_ids, reason, trigger, rule,
-                    suppressed, budget, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id, decision_id) DO UPDATE SET
-                    intent_ids = excluded.intent_ids,
-                    reason = excluded.reason,
-                    trigger = excluded.trigger,
-                    rule = excluded.rule,
-                    suppressed = excluded.suppressed,
-                    budget = excluded.budget
-                """,
-                (
-                    run_id,
-                    str(record["decision_id"]),
-                    json.dumps(
-                        list(record.get("intent_ids") or []), ensure_ascii=False
-                    ),
-                    str(record.get("reason") or ""),
-                    trigger_sql,
-                    rule_sql,
-                    json.dumps(suppressed_val, ensure_ascii=False),
-                    json.dumps(budget_val, ensure_ascii=False, sort_keys=True),
-                    time.time(),
-                ),
-            )
-
-    def record_work_item(
-        self,
-        run_id: int,
-        record: Mapping[str, Any],
-        *,
-        attempts: int | None = None,
-        max_attempts: int | None = None,
-        depends_on: Iterable[str] | None = None,
-        assigned_intent_id: str | None = None,
-        last_report: Any = None,
-    ) -> None:
-        """Insert or update one work item; resume replaces its status in place."""
-        attempts_val = int(
-            attempts if attempts is not None else (record.get("attempts") or 0)
-        )
-        max_attempts_raw = (
-            max_attempts if max_attempts is not None else record.get("max_attempts")
-        )
-        max_attempts_val = int(2 if max_attempts_raw is None else max_attempts_raw)
-        depends_on_val = (
-            list(depends_on)
-            if depends_on is not None
-            else list(record.get("depends_on") or [])
-        )
-        assigned_raw = (
-            assigned_intent_id
-            if assigned_intent_id is not None
-            else record.get("assigned_intent_id")
-        )
-        assigned_val = str(assigned_raw) if assigned_raw is not None else None
-        last_report_raw = (
-            last_report if last_report is not None else record.get("last_report")
-        )
-        if last_report_raw is None:
-            last_report_sql = None
-        elif isinstance(last_report_raw, str):
-            last_report_sql = last_report_raw
-        else:
-            last_report_sql = json.dumps(
-                last_report_raw, ensure_ascii=False, sort_keys=True
-            )
-
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO work_items (
-                    run_id, work_item_id, intent_id, kind, stage, subject_type,
-                    subject_id, status, detail, artifacts, error, attempts,
-                    max_attempts, depends_on, assigned_intent_id, last_report,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id, work_item_id) DO UPDATE SET
-                    status = excluded.status,
-                    detail = excluded.detail,
-                    artifacts = excluded.artifacts,
-                    error = excluded.error,
-                    attempts = excluded.attempts,
-                    max_attempts = excluded.max_attempts,
-                    depends_on = excluded.depends_on,
-                    assigned_intent_id = excluded.assigned_intent_id,
-                    last_report = excluded.last_report,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    run_id,
-                    str(record["work_item_id"]),
-                    str(record["intent_id"]),
-                    str(record["kind"]),
-                    int(record["stage"]),
-                    str(record["subject_type"]),
-                    str(record["subject_id"]),
-                    str(record["status"]),
-                    str(record.get("detail") or ""),
-                    json.dumps(list(record.get("artifacts") or []), ensure_ascii=False),
-                    str(record.get("error") or ""),
-                    attempts_val,
-                    max_attempts_val,
-                    json.dumps(depends_on_val, ensure_ascii=False),
-                    assigned_val,
-                    last_report_sql,
-                    float(record.get("created_at") or time.time()),
-                    float(record.get("updated_at") or time.time()),
-                ),
-            )
-
-    def record_observation(
-        self,
-        run_id: int,
-        record: Mapping[str, Any],
-        *,
-        file_path: str | None = None,
-        function_name: str | None = None,
-        lines: str | None = None,
-        conclusion: str | None = None,
-        evidence: Iterable[str] | None = None,
-        source_work_item: str | None = None,
-    ) -> None:
-        """Persist one shared observation; duplicate ids collapse in place."""
-        file_path_val = str(
-            file_path
-            if file_path is not None
-            else (record.get("file_path") or record.get("file") or "")
-        )
-        raw_fn = (
-            function_name
-            if function_name is not None
-            else (
-                record.get("function_name")
-                if "function_name" in record
-                else record.get("function")
-            )
-        )
-        function_name_val = str(raw_fn) if raw_fn is not None else None
-        raw_lines = lines if lines is not None else record.get("lines")
-        lines_val = str(raw_lines) if raw_lines is not None else None
-        conclusion_val = str(
-            conclusion if conclusion is not None else (record.get("conclusion") or "")
-        )
-        if evidence is not None:
-            evidence_val = [str(item) for item in evidence]
-        else:
-            raw_evidence = record.get("evidence")
-            if isinstance(raw_evidence, str):
-                evidence_val = [raw_evidence] if raw_evidence else []
-            elif isinstance(raw_evidence, (list, tuple)):
-                evidence_val = [str(item) for item in raw_evidence]
-            else:
-                evidence_val = []
-        raw_source = (
-            source_work_item
-            if source_work_item is not None
-            else record.get("source_work_item")
-        )
-        source_work_item_val = str(raw_source) if raw_source is not None else None
-        kind_val = str(record["kind"])
-
-        raw_obs_id = record.get("observation_id")
-        if raw_obs_id:
-            observation_id_val = str(raw_obs_id)
-        else:
-            observation_id_val = compute_observation_id(
-                run_id, file_path_val, function_name_val, kind_val, conclusion_val
-            )
-
-        intent_id_val = str(record.get("intent_id") or source_work_item_val or "")
-        subject_type_val = str(
-            record.get("subject_type") or ("file" if file_path_val else "")
-        )
-        subject_id_val = str(record.get("subject_id") or file_path_val or "")
-
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO observations (
-                    run_id, observation_id, intent_id, subject_type, subject_id,
-                    kind, payload, file_path, function_name, lines, conclusion,
-                    evidence, source_work_item, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id, observation_id) DO UPDATE SET
-                    payload = excluded.payload,
-                    file_path = excluded.file_path,
-                    function_name = excluded.function_name,
-                    lines = excluded.lines,
-                    conclusion = excluded.conclusion,
-                    evidence = excluded.evidence,
-                    source_work_item = excluded.source_work_item
-                """,
-                (
-                    run_id,
-                    observation_id_val,
-                    intent_id_val,
-                    subject_type_val,
-                    subject_id_val,
-                    kind_val,
-                    json.dumps(
-                        record.get("payload") or {}, ensure_ascii=False, sort_keys=True
-                    ),
-                    file_path_val,
-                    function_name_val,
-                    lines_val,
-                    conclusion_val,
-                    json.dumps(evidence_val, ensure_ascii=False),
-                    source_work_item_val,
-                    float(record.get("created_at") or time.time()),
-                ),
-            )
-
-    @staticmethod
-    def _decode_observation_row(row: sqlite3.Row) -> dict[str, Any]:
-        item = dict(row)
-        try:
-            item["payload"] = json.loads(item.get("payload") or "{}")
-        except (TypeError, ValueError):
-            item["payload"] = {}
-        try:
-            parsed_evidence = json.loads(item.get("evidence") or "[]")
-            item["evidence"] = parsed_evidence if isinstance(parsed_evidence, list) else []
-        except (TypeError, ValueError):
-            item["evidence"] = []
-        return item
-
-    def list_observations(self, run_id: int) -> list[dict[str, Any]]:
-        """Return all observations recorded for a run in deterministic order."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM observations
-                WHERE run_id = ?
-                ORDER BY file_path, COALESCE(function_name, ''), observation_id
-                """,
-                (run_id,),
-            ).fetchall()
-        return [self._decode_observation_row(row) for row in rows]
-
-    def observations_for_file(
-        self, run_id: int, file_path: str
-    ) -> list[dict[str, Any]]:
-        """Return all observations recorded for a specific source file in a run."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM observations
-                WHERE run_id = ? AND file_path = ?
-                ORDER BY COALESCE(function_name, ''), observation_id
-                """,
-                (run_id, str(file_path)),
-            ).fetchall()
-        return [self._decode_observation_row(row) for row in rows]
-
-    def record_work_edge(
-        self,
-        run_id: int,
-        src_type: str,
-        src_id: str,
-        dst_type: str,
-        dst_id: str,
-        relation: str,
-    ) -> None:
-        """Insert a directed edge in the run work graph; duplicates are ignored."""
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO work_edges (
-                    run_id, src_type, src_id, dst_type, dst_id, relation
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    run_id,
-                    str(src_type),
-                    str(src_id),
-                    str(dst_type),
-                    str(dst_id),
-                    str(relation),
-                ),
-            )
-
-    def list_work_edges(
-        self,
-        run_id: int,
-        *,
-        src_id: str | None = None,
-        dst_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """List directed work-graph edges for a run with optional endpoint filters."""
-        clauses = ["run_id = ?"]
-        params: list[Any] = [run_id]
-        if src_id is not None:
-            clauses.append("src_id = ?")
-            params.append(str(src_id))
-        if dst_id is not None:
-            clauses.append("dst_id = ?")
-            params.append(str(dst_id))
-        where = " AND ".join(clauses)
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT run_id, src_type, src_id, dst_type, dst_id, relation
-                FROM work_edges
-                WHERE {where}
-                ORDER BY src_type, src_id, relation, dst_type, dst_id
-                """,
-                params,
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def list_planner_intents(self, run_id: int) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM intents WHERE run_id = ? ORDER BY stage, intent_id",
-                (run_id,),
-            ).fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            try:
-                item["payload"] = json.loads(item.get("payload") or "{}")
-            except (TypeError, ValueError):
-                item["payload"] = {}
-            result.append(item)
-        return result
-
-    def list_planner_decisions(self, run_id: int) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM planner_decisions WHERE run_id = ? "
-                "ORDER BY created_at, id",
-                (run_id,),
-            ).fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            try:
-                item["intent_ids"] = json.loads(item.get("intent_ids") or "[]")
-            except (TypeError, ValueError):
-                item["intent_ids"] = []
-            try:
-                parsed_suppressed = json.loads(item.get("suppressed") or "[]")
-                item["suppressed"] = (
-                    parsed_suppressed if isinstance(parsed_suppressed, list) else []
-                )
-            except (TypeError, ValueError):
-                item["suppressed"] = []
-            try:
-                parsed_budget = json.loads(item.get("budget") or "{}")
-                item["budget"] = (
-                    parsed_budget if isinstance(parsed_budget, dict) else {}
-                )
-            except (TypeError, ValueError):
-                item["budget"] = {}
-            raw_trigger = item.get("trigger")
-            if isinstance(raw_trigger, str):
-                try:
-                    parsed_trigger = json.loads(raw_trigger)
-                    if isinstance(parsed_trigger, (dict, list)):
-                        item["trigger"] = parsed_trigger
-                except ValueError:
-                    pass
-            result.append(item)
-        return result
-
-    def list_work_items(self, run_id: int) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM work_items WHERE run_id = ? ORDER BY stage, id",
-                (run_id,),
-            ).fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            try:
-                item["artifacts"] = json.loads(item.get("artifacts") or "[]")
-            except (TypeError, ValueError):
-                item["artifacts"] = []
-            try:
-                parsed_depends = json.loads(item.get("depends_on") or "[]")
-                item["depends_on"] = (
-                    parsed_depends if isinstance(parsed_depends, list) else []
-                )
-            except (TypeError, ValueError):
-                item["depends_on"] = []
-            raw_report = item.get("last_report")
-            if isinstance(raw_report, str):
-                try:
-                    parsed_report = json.loads(raw_report)
-                    if isinstance(parsed_report, (dict, list)):
-                        item["last_report"] = parsed_report
-                except ValueError:
-                    pass
-            result.append(item)
-        return result
-
-    def get_planner_replay_bundle(
-        self, run_id: int
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Return decisions, intents, and work items for replaying one run."""
-        return {
-            "decisions": self.list_planner_decisions(run_id),
-            "intents": self.list_planner_intents(run_id),
-            "work_items": self.list_work_items(run_id),
-        }
-
-    # ── HITL outbox & per-intent metrics (P3) ──────────────────────────
-
-    @staticmethod
-    def _decode_outbox_row(row: sqlite3.Row) -> dict[str, Any]:
-        item = dict(row)
-        try:
-            parsed_payload = json.loads(item.get("payload") or "{}")
-            item["payload"] = (
-                parsed_payload if isinstance(parsed_payload, dict) else {}
-            )
-        except (TypeError, ValueError):
-            item["payload"] = {}
-        raw_result = item.get("result")
-        if isinstance(raw_result, str):
-            with contextlib.suppress(ValueError):
-                item["result"] = json.loads(raw_result)
-        return item
-
-    def enqueue_outbox_action(
-        self, run_id: int, record: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        """Insert one pending outbox action; idempotent on ``(run_id, action_id)``.
-
-        Existing rows (including approved, rejected, executed, or failed ones)
-        are never reset back to ``pending``.
-        """
-        action_id = str(record["action_id"]).strip()
-        if not action_id:
-            raise ValueError("action_id must be non-empty")
-        action_kind = str(record["action_kind"]).strip()
-        if not action_kind:
-            raise ValueError("action_kind must be non-empty")
-        target = str(record["target"])
-        raw_work_item = record.get("work_item_id")
-        work_item_id = str(raw_work_item) if raw_work_item is not None else None
-        payload_raw = record.get("payload")
-        if payload_raw is None:
-            payload_sql = "{}"
-        elif isinstance(payload_raw, str):
-            payload_sql = payload_raw
-        else:
-            payload_sql = json.dumps(
-                payload_raw, ensure_ascii=False, sort_keys=True
-            )
-        now = time.time()
-        created_at = float(record.get("created_at") or now)
-        updated_at = float(record.get("updated_at") or now)
-
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO outbox_actions (
-                    run_id, action_id, work_item_id, action_kind, target,
-                    payload, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-                """,
-                (
-                    run_id,
-                    action_id,
-                    work_item_id,
-                    action_kind,
-                    target,
-                    payload_sql,
-                    created_at,
-                    updated_at,
-                ),
-            )
-            row = conn.execute(
-                """
-                SELECT * FROM outbox_actions
-                WHERE run_id = ? AND action_id = ?
-                """,
-                (run_id, action_id),
-            ).fetchone()
-        assert row is not None
-        return self._decode_outbox_row(row)
-
-    def get_outbox_action(
-        self, run_id: int, action_id: str
-    ) -> dict[str, Any] | None:
-        """Fetch one persisted outbox action by ``(run_id, action_id)``."""
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM outbox_actions
-                WHERE run_id = ? AND action_id = ?
-                """,
-                (run_id, str(action_id)),
-            ).fetchone()
-        return self._decode_outbox_row(row) if row is not None else None
-
-    def list_outbox_actions(
-        self, run_id: int, *, status: str | None = None
-    ) -> list[dict[str, Any]]:
-        """List outbox actions for a run, optionally filtered by status."""
-        clauses = ["run_id = ?"]
-        params: list[Any] = [run_id]
-        if status is not None:
-            clauses.append("status = ?")
-            params.append(str(status))
-        where = " AND ".join(clauses)
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT * FROM outbox_actions
-                WHERE {where}
-                ORDER BY created_at, id
-                """,
-                params,
-            ).fetchall()
-        return [self._decode_outbox_row(row) for row in rows]
-
-    def decide_outbox_action(
-        self,
-        run_id: int,
-        action_id: str,
-        *,
-        decision: str,
-        reviewer: str,
-        note: str = "",
-    ) -> dict[str, Any]:
-        """Approve or reject a pending outbox action.
-
-        Only transitions from ``pending`` to ``approved`` or ``rejected`` are
-        permitted; any other state or invalid decision raises ``ValueError``.
-        """
-        if decision not in {"approved", "rejected"}:
-            raise ValueError(
-                f"Invalid outbox decision {decision!r}; expected 'approved' or 'rejected'"
-            )
-        action_key = str(action_id)
-        now = time.time()
-        with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE outbox_actions
-                SET status = ?, reviewer = ?, decision_note = ?, updated_at = ?
-                WHERE run_id = ? AND action_id = ? AND status = 'pending'
-                """,
-                (decision, str(reviewer), str(note), now, run_id, action_key),
-            )
-            if cursor.rowcount == 0:
-                existing = conn.execute(
-                    """
-                    SELECT status FROM outbox_actions
-                    WHERE run_id = ? AND action_id = ?
-                    """,
-                    (run_id, action_key),
-                ).fetchone()
-                if existing is None:
-                    raise ValueError(
-                        f"Outbox action not found: run_id={run_id}, action_id={action_key!r}"
-                    )
-                raise ValueError(
-                    f"Cannot transition outbox action {action_key!r} from "
-                    f"{existing['status']!r} to {decision!r}; expected 'pending'"
-                )
-            row = conn.execute(
-                """
-                SELECT * FROM outbox_actions
-                WHERE run_id = ? AND action_id = ?
-                """,
-                (run_id, action_key),
-            ).fetchone()
-        assert row is not None
-        return self._decode_outbox_row(row)
-
-    def claim_outbox_action(
-        self,
-        run_id: int,
-        action_id: str,
-    ) -> dict[str, Any] | None:
-        """Atomically claim an ``approved`` outbox action for execution.
-
-        Transitions ``approved`` -> ``executing`` via a single conditional
-        UPDATE so concurrent callers cannot double-execute the same action.
-        Returns the claimed row, or ``None`` if not currently ``approved``.
-        """
-        action_key = str(action_id)
-        now = time.time()
-        with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE outbox_actions
-                SET status = 'executing', updated_at = ?
-                WHERE run_id = ? AND action_id = ? AND status = 'approved'
-                """,
-                (now, run_id, action_key),
-            )
-            if cursor.rowcount == 0:
-                return None
-            row = conn.execute(
-                """
-                SELECT * FROM outbox_actions
-                WHERE run_id = ? AND action_id = ?
-                """,
-                (run_id, action_key),
-            ).fetchone()
-        return self._decode_outbox_row(row) if row is not None else None
-
-    def mark_outbox_executed(
-        self,
-        run_id: int,
-        action_id: str,
-        *,
-        status: str = "executed",
-        result: Any = None,
-        error: str | None = None,
-    ) -> dict[str, Any]:
-        """Record execution outcome for an approved/executing outbox action.
-
-        Only transitions from ``approved`` or ``executing`` to ``executed`` or
-        ``failed`` are permitted; any other state or status raises ``ValueError``.
-        """
-        if status not in {"executed", "failed"}:
-            raise ValueError(
-                f"Invalid outbox execution status {status!r}; expected 'executed' or 'failed'"
-            )
-        action_key = str(action_id)
-        result_sql = (
-            None
-            if result is None
-            else json.dumps(result, ensure_ascii=False, sort_keys=True)
-        )
-        error_sql = None if error is None else str(error)
-        now = time.time()
-        with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE outbox_actions
-                SET status = ?, result = ?, error = ?, updated_at = ?
-                WHERE run_id = ? AND action_id = ? AND status IN ('approved', 'executing')
-                """,
-                (status, result_sql, error_sql, now, run_id, action_key),
-            )
-            if cursor.rowcount == 0:
-                existing = conn.execute(
-                    """
-                    SELECT status FROM outbox_actions
-                    WHERE run_id = ? AND action_id = ?
-                    """,
-                    (run_id, action_key),
-                ).fetchone()
-                if existing is None:
-                    raise ValueError(
-                        f"Outbox action not found: run_id={run_id}, action_id={action_key!r}"
-                    )
-                raise ValueError(
-                    f"Cannot mark outbox action {action_key!r} as {status!r} from "
-                    f"{existing['status']!r}; expected 'approved'"
-                )
-            row = conn.execute(
-                """
-                SELECT * FROM outbox_actions
-                WHERE run_id = ? AND action_id = ?
-                """,
-                (run_id, action_key),
-            ).fetchone()
-        assert row is not None
-        return self._decode_outbox_row(row)
-
-    def record_intent_metrics(
-        self, run_id: int, record: Mapping[str, Any]
-    ) -> None:
-        """Insert or update per-intent cost/latency metrics; idempotent on ``(run_id, intent_id)``."""
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO intent_metrics (
-                    run_id, intent_id, work_item_id, kind, stage, model,
-                    status, latency_ms, input_tokens, output_tokens, cost_usd,
-                    created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id, intent_id) DO UPDATE SET
-                    work_item_id = excluded.work_item_id,
-                    kind = excluded.kind,
-                    stage = excluded.stage,
-                    model = excluded.model,
-                    status = excluded.status,
-                    latency_ms = excluded.latency_ms,
-                    input_tokens = excluded.input_tokens,
-                    output_tokens = excluded.output_tokens,
-                    cost_usd = excluded.cost_usd
-                """,
-                (
-                    run_id,
-                    str(record["intent_id"]),
-                    str(record.get("work_item_id") or ""),
-                    str(record.get("kind") or ""),
-                    int(record.get("stage") or 0),
-                    str(record.get("model") or ""),
-                    str(record.get("status") or ""),
-                    float(record.get("latency_ms") or 0.0),
-                    int(record.get("input_tokens") or 0),
-                    int(record.get("output_tokens") or 0),
-                    float(record.get("cost_usd") or 0.0),
-                    float(record.get("created_at") or time.time()),
-                ),
-            )
-
-    def list_intent_metrics(self, run_id: int) -> list[dict[str, Any]]:
-        """Return all per-intent metric rows for a run in deterministic order."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM intent_metrics
-                WHERE run_id = ?
-                ORDER BY stage, created_at, id
-                """,
-                (run_id,),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def summarize_intent_metrics_by_model(
-        self, run_id: int
-    ) -> dict[str, dict[str, Any]]:
-        """Aggregate intent counts, latency, tokens, and USD cost grouped by model."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT
-                    model,
-                    COUNT(*) AS intents,
-                    COALESCE(SUM(latency_ms), 0.0) AS total_latency_ms,
-                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd
-                FROM intent_metrics
-                WHERE run_id = ?
-                GROUP BY model
-                ORDER BY model
-                """,
-                (run_id,),
-            ).fetchall()
-        return {
-            str(row["model"]): {
-                "intents": int(row["intents"]),
-                "total_latency_ms": float(row["total_latency_ms"]),
-                "input_tokens": int(row["input_tokens"]),
-                "output_tokens": int(row["output_tokens"]),
-                "cost_usd": float(row["cost_usd"]),
-            }
-            for row in rows
-        }
 
     # ── Database-backed Disclosure catalogue ───────────────────────────
 

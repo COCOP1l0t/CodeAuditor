@@ -115,7 +115,7 @@ class ModelPool:
         cls,
         config: Any,
         env: Mapping[str, str] | None = None,
-    ) -> "ModelPool":
+    ) -> ModelPool:
         """Build a ``ModelPool`` from an ``AuditConfig``-like object and env vars.
 
         Precedence (highest to lowest):

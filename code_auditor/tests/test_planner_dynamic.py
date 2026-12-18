@@ -31,6 +31,22 @@ from code_auditor.planner import (
 from code_auditor.stage_state import read_stage_state
 
 
+_BASE_WORKER_KINDS = (
+    "setup",
+    "context",
+    "decompose",
+    "hunt",
+    "evaluate",
+    "dedupe",
+    "reproduce",
+    "disclose",
+)
+
+
+def _workers_for(worker: Any, *extra_kinds: str) -> dict[str, Any]:
+    return dict.fromkeys((*_BASE_WORKER_KINDS, *extra_kinds), worker)
+
+
 def _config(
     tmp_path: Path,
     name: str,
@@ -148,20 +164,7 @@ async def test_dynamic_rule1_trace_flow_chain_accumulates_depth_and_suppresses_d
 
     budget = Budget(max_intents=32, max_depth=2, max_parallel=1)
     planner = DynamicPlanner(run_id=run_id, budget=budget)
-    workers = {
-        k: _worker
-        for k in (
-            "setup",
-            "context",
-            "decompose",
-            "hunt",
-            "trace_flow",
-            "evaluate",
-            "dedupe",
-            "reproduce",
-            "disclose",
-        )
-    }
+    workers = _workers_for(_worker, "trace_flow")
     scheduler = Scheduler(
         planner=planner,
         workers=workers,
@@ -260,20 +263,7 @@ async def test_dynamic_rule2_split_au_hunts_children_and_enforces_target_au_coun
     budget = Budget(max_intents=32, max_depth=2, max_parallel=1)
     # 1 root AU + 1 allowed split hits target_au_count=2; second split must be suppressed.
     planner = DynamicPlanner(run_id=run_id, budget=budget, target_au_count=2)
-    workers = {
-        k: _worker
-        for k in (
-            "setup",
-            "context",
-            "decompose",
-            "hunt",
-            "split_au",
-            "evaluate",
-            "dedupe",
-            "reproduce",
-            "disclose",
-        )
-    }
+    workers = _workers_for(_worker, "split_au")
     scheduler = Scheduler(
         planner=planner,
         workers=workers,
@@ -383,19 +373,7 @@ async def test_dynamic_rule3_stage4_variant_runs_before_dedupe_and_passes_artifa
 
     budget = Budget(max_intents=32, max_depth=2, max_parallel=1)
     planner = DynamicPlanner(run_id=run_id, budget=budget)
-    workers = {
-        k: _worker
-        for k in (
-            "setup",
-            "context",
-            "decompose",
-            "hunt",
-            "evaluate",
-            "dedupe",
-            "reproduce",
-            "disclose",
-        )
-    }
+    workers = _workers_for(_worker)
     scheduler = Scheduler(
         planner=planner,
         workers=workers,
@@ -480,20 +458,7 @@ async def test_dynamic_rule4_stage5_retest_on_drop_and_fail_hands_off_to_disclos
 
     budget = Budget(max_intents=32, max_depth=3, max_parallel=1)
     planner = DynamicPlanner(run_id=run_id, budget=budget, max_retest_attempts=2)
-    workers = {
-        k: _worker
-        for k in (
-            "setup",
-            "context",
-            "decompose",
-            "hunt",
-            "evaluate",
-            "dedupe",
-            "reproduce",
-            "retest",
-            "disclose",
-        )
-    }
+    workers = _workers_for(_worker, "retest")
     scheduler = Scheduler(
         planner=planner,
         workers=workers,
@@ -556,20 +521,7 @@ async def test_dynamic_rule4_stage5_retest_exhaustion_settles_without_loop(
 
     budget = Budget(max_intents=32, max_depth=4, max_parallel=1)
     planner = DynamicPlanner(run_id=run_id, budget=budget, max_retest_attempts=2)
-    workers = {
-        k: _worker
-        for k in (
-            "setup",
-            "context",
-            "decompose",
-            "hunt",
-            "evaluate",
-            "dedupe",
-            "reproduce",
-            "retest",
-            "disclose",
-        )
-    }
+    workers = _workers_for(_worker, "retest")
     scheduler = Scheduler(
         planner=planner,
         workers=workers,
@@ -615,10 +567,7 @@ async def test_budget_stop_max_intents_records_decision_in_sqlite(
 
     budget = Budget(max_intents=2, max_parallel=max_parallel)
     planner = DynamicPlanner(run_id=run_id, budget=budget)
-    workers = {
-        k: _ok_worker
-        for k in ("setup", "context", "decompose", "hunt", "evaluate", "dedupe", "reproduce", "disclose")
-    }
+    workers = _workers_for(_ok_worker)
     scheduler = Scheduler(
         planner=planner,
         workers=workers,
@@ -660,10 +609,7 @@ async def test_budget_stop_max_wall_seconds_records_decision_in_sqlite(
         )
 
     planner = DynamicPlanner(run_id=run_id, budget=budget)
-    workers = {
-        k: _worker
-        for k in ("setup", "context", "decompose", "hunt", "evaluate", "dedupe", "reproduce", "disclose")
-    }
+    workers = _workers_for(_worker)
     scheduler = Scheduler(
         planner=planner,
         workers=workers,
@@ -1141,22 +1087,7 @@ async def test_dynamic_determinism_and_replay_from_store(
     replay_planner = ReplayPlanner.from_store(store_1, run_id_1)
     replay_budget = Budget(max_intents=128, max_depth=4, max_parallel=1)
     replay_blackboard = RunBlackboard(SimpleNamespace())
-    workers = {
-        kind: _recording_worker
-        for kind in (
-            "setup",
-            "context",
-            "decompose",
-            "hunt",
-            "trace_flow",
-            "split_au",
-            "evaluate",
-            "dedupe",
-            "reproduce",
-            "retest",
-            "disclose",
-        )
-    }
+    workers = _workers_for(_recording_worker, "trace_flow", "split_au", "retest")
     replay_scheduler = Scheduler(
         planner=replay_planner,
         workers=workers,

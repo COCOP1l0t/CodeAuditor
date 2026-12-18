@@ -13,14 +13,14 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
-from ..config import AuditConfig, AnalysisUnit
+from ..config import AnalysisUnit, AuditConfig, sandbox_mode_from_flags
 from ..layout import stage1_paths, stage4_paths
 from ..observations import load_sidecar_report
 from ..repos import cleanup_poc_worktree, ensure_poc_worktree
 from ..runtime_capabilities import require_stage56_execution
-from ..stage_runtime import StageProgress, stage_span
+from ..stage_runtime import ProgressReporter, StageProgress, stage_span
 from .blackboard import RunBlackboard, RunContext
 from .intent import Intent
 from .policy import select_stage5_vulnerabilities
@@ -39,7 +39,7 @@ class HuntOp(Protocol):
         checkpoint: Any,
         auditing_focus_path: str,
         vuln_criteria_path: str,
-        progress: object | None = None,
+        progress: ProgressReporter | None = None,
     ) -> list[str]: ...
 
 
@@ -50,7 +50,7 @@ class EvaluateOp(Protocol):
         config: AuditConfig,
         checkpoint: Any,
         vuln_criteria_path: str,
-        progress: object | None = None,
+        progress: ProgressReporter | None = None,
     ) -> list[str]: ...
 
 
@@ -60,7 +60,7 @@ class ReproduceOp(Protocol):
         vuln_files: list[str],
         config: AuditConfig,
         checkpoint: Any,
-        progress: object | None = None,
+        progress: ProgressReporter | None = None,
     ) -> list[str]: ...
 
 
@@ -70,7 +70,7 @@ class DiscloseOp(Protocol):
         stage5_reports: list[str],
         config: AuditConfig,
         checkpoint: Any,
-        progress: object | None = None,
+        progress: ProgressReporter | None = None,
     ) -> list[str]: ...
 
 
@@ -240,9 +240,9 @@ def _config_for_intent(config: AuditConfig, intent: Intent) -> AuditConfig:
         return config
     cloned = copy.copy(config)
     if hasattr(cloned, "model"):
-        setattr(cloned, "model", model_name)
+        cloned.model = model_name
     if intent.stage >= 5 and hasattr(cloned, "poc_model"):
-        setattr(cloned, "poc_model", model_name)
+        cloned.poc_model = model_name
     return cloned
 
 
@@ -391,12 +391,8 @@ async def run_reproduce_stage(
         f"Reproducing {len(stage5_vuln_files)} vulnerabilities",
     ) as progress:
         if stage5_vuln_files:
-            sandbox_mode = (
-                "docker-networked"
-                if cfg.sandbox_enabled and cfg.sandbox_network_enabled
-                else "docker-isolated"
-                if cfg.sandbox_enabled
-                else "local-worktree"
+            sandbox_mode = sandbox_mode_from_flags(
+                cfg.sandbox_enabled, cfg.sandbox_network_enabled
             )
             require_stage56_execution(sandbox_mode, cfg.sandbox_runtime)
         if (
@@ -412,7 +408,7 @@ async def run_reproduce_stage(
                 if is_dataclass(cfg) and not isinstance(cfg, type):
                     cfg = replace(cfg, poc_worktree=worktree)
                 else:
-                    setattr(cfg, "poc_worktree", worktree)
+                    cfg.poc_worktree = worktree
         stage5_reports = await context.ops.reproduce(
             stage5_vuln_files, cfg, context.checkpoint, progress=progress
         )
@@ -606,12 +602,8 @@ class StageLifecycleCoordinator:
             if self.stage56_checked:
                 return
             config = self._context.config
-            sandbox_mode = (
-                "docker-networked"
-                if config.sandbox_enabled and config.sandbox_network_enabled
-                else "docker-isolated"
-                if config.sandbox_enabled
-                else "local-worktree"
+            sandbox_mode = sandbox_mode_from_flags(
+                config.sandbox_enabled, config.sandbox_network_enabled
             )
             require_stage56_execution(sandbox_mode, config.sandbox_runtime)
             if not config.sandbox_enabled and config.poc_worktree is None:
@@ -944,7 +936,7 @@ def build_fine_workers(
         cfg = _config_for_intent(ctx.config, intent)
         repro_op = ctx.ops.reproduce_vuln or default_reproduce_vuln
         if strategy and _accepts_kwarg(repro_op, "strategy"):
-            report_path = await repro_op(
+            report_path = await cast(Any, repro_op)(
                 vuln_path, cfg, ctx.checkpoint, strategy=strategy
             )
         else:

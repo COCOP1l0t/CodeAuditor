@@ -76,9 +76,9 @@ def test_compute_observation_id_collapses_whitespace_and_case() -> None:
 
 
 def test_observation_record_from_raw_and_validation() -> None:
-    assert OBSERVATION_KINDS == frozenset(
+    assert frozenset(
         {"contract", "trust_boundary", "data_flow", "dead_code", "already_investigated"}
-    )
+    ) == OBSERVATION_KINDS
     rec = ObservationRecord.from_raw(
         7,
         {

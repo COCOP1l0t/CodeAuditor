@@ -14,7 +14,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 from .logger import get_logger
 
@@ -130,6 +131,7 @@ class ObservationRecord:
         conclusion = str(raw.get("conclusion") or "").strip()
 
         raw_evidence = raw.get("evidence")
+        evidence: tuple[str, ...]
         if isinstance(raw_evidence, str):
             evidence = (raw_evidence.strip(),) if raw_evidence.strip() else ()
         elif isinstance(raw_evidence, (list, tuple)):

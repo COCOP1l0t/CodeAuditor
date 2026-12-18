@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 DEFAULT_MAX_INTENTS = 64
 DEFAULT_MAX_DEPTH = 2
@@ -53,7 +54,7 @@ class Budget:
     @classmethod
     def from_config(
         cls, config: object, env: Mapping[str, str] | None = None
-    ) -> "Budget":
+    ) -> Budget:
         values = os.environ if env is None else env
         return cls(
             max_intents=_int_env(values, "CODE_AUDITOR_MAX_INTENTS", DEFAULT_MAX_INTENTS),

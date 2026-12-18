@@ -54,7 +54,7 @@ from .planner.adapters import (
     run_setup_stage,
 )
 from .planner.policy import (
-    select_stage5_vulnerabilities as _select_stage5_vulnerabilities,
+    select_stage5_vulnerabilities as _select_stage5_vulnerabilities,  # noqa: F401
 )
 from .trajectory import (
     BLOBS_DIRNAME,

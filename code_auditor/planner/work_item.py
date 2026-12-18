@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from .intent import Intent
@@ -14,7 +14,7 @@ WORKER_REPORT_STATUSES = frozenset(
 )
 
 
-class WorkItemStatus(str, Enum):
+class WorkItemStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
     DONE = "done"
@@ -71,7 +71,7 @@ class WorkItem:
     last_report: dict[str, Any] | None = None
 
     @classmethod
-    def from_intent(cls, intent: Intent) -> "WorkItem":
+    def from_intent(cls, intent: Intent) -> WorkItem:
         return cls(
             work_item_id=intent.idempotency_key,
             intent_id=intent.intent_id,

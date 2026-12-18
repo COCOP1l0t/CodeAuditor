@@ -7,7 +7,8 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ..logger import get_logger
 from ..utils import record_task_error
@@ -19,7 +20,7 @@ from .planner import Planner, PlannerDecision
 from .policy import DispatchPolicy
 from .work_item import WorkItem, WorkItemStatus, WorkerReport
 
-Worker = Callable[[Intent, object], Awaitable[WorkerReport]]
+Worker = Callable[[Intent, Any], Awaitable[WorkerReport]]
 
 logger = get_logger("planner.scheduler")
 

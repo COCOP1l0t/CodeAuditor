@@ -10,14 +10,15 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any
+from collections.abc import Awaitable, Callable, Mapping
 
 if TYPE_CHECKING:
     from ..db import AuditStore
 
 
-class OutboxStatus(str, Enum):
+class OutboxStatus(StrEnum):
     """Lifecycle states of a persisted HITL outbox action."""
 
     PENDING = "pending"

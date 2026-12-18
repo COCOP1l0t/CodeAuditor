@@ -115,7 +115,8 @@ class PlannerJournal:
         return self.store is not None and bool(self.run_id)
 
     def record_intent(self, intent: Intent) -> None:
-        if not self.enabled:
+        store = self.store
+        if store is None or not self.run_id:
             return
         record = {
             "intent_id": intent.intent_id,
@@ -127,10 +128,11 @@ class PlannerJournal:
             "payload": intent.payload(),
             "created_by": intent.created_by,
         }
-        self._safe("intent", self.store.record_planner_intent, record)
+        self._safe("intent", store.record_planner_intent, record)
 
     def record_decision(self, decision: Any) -> None:
-        if not self.enabled:
+        store = self.store
+        if store is None or not self.run_id:
             return
         record: dict[str, Any] = {
             "decision_id": decision.decision_id,
@@ -150,10 +152,11 @@ class PlannerJournal:
         if budget_snapshot is not None:
             record["budget_snapshot"] = budget_snapshot
             record["budget"] = budget_snapshot
-        self._safe("decision", self.store.record_planner_decision, record)
+        self._safe("decision", store.record_planner_decision, record)
 
     def record_work_item(self, item: WorkItem) -> None:
-        if not self.enabled:
+        store = self.store
+        if store is None or not self.run_id:
             return
         record = {
             "work_item_id": item.work_item_id,
@@ -174,7 +177,7 @@ class PlannerJournal:
             "created_at": item.created_at,
             "updated_at": item.updated_at,
         }
-        self._safe("work item", self.store.record_work_item, record)
+        self._safe("work item", store.record_work_item, record)
 
     def record_observation(self, record: dict[str, Any]) -> None:
         if not self.enabled:

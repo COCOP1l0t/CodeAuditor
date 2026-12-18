@@ -94,10 +94,13 @@ def _reconstruct_intent(
     raw_stage = record.get("stage")
     stage = int(raw_stage) if raw_stage is not None else INTENT_STAGE[kind]
 
+    raw_run_id = record.get("run_id")
     resolved_run_id = (
         int(run_id)
         if run_id is not None
-        else int(record.get("run_id") if record.get("run_id") is not None else 0)
+        else int(raw_run_id)
+        if raw_run_id is not None
+        else 0
     )
 
     raw_subject = record.get("subject")
@@ -412,7 +415,7 @@ class ReplayPlanner:
                 done=True,
                 rule="replay_complete",
             )
-        running_keys = (
+        running_keys: frozenset[str] = (
             getattr(view, "running_keys", frozenset()) if view is not None else frozenset()
         )
         if running_keys:

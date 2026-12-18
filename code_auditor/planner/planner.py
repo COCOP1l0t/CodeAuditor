@@ -283,6 +283,9 @@ class FineGrainedPlanner:
             if step is not None:
                 return step
 
+        return self._plan_stage6(view)
+
+    def _plan_stage6(self, view: BlackboardView) -> PlannerDecision:
         # Stage 6: always coarse disclose.
         if 5 not in self.fine_stages:
             stage6_deps: tuple[str, ...] = ("stage5",)
@@ -503,10 +506,10 @@ class FineGrainedPlanner:
             )
         return None
 
-    def _plan_stage5_fine(self, view: BlackboardView) -> PlannerDecision | None:
-        known = self._known_keys(view)
+    def _resolve_stage5_selection(
+        self, view: BlackboardView
+    ) -> tuple[list[str], list[dict[str, Any]]]:
         suppressed: list[dict[str, Any]] = []
-
         if not self._stage5_selection_computed:
             if "stage4:dedupe" in view.artifacts_by_key:
                 vuln_files = list(view.artifacts_by_key["stage4:dedupe"])
@@ -522,26 +525,33 @@ class FineGrainedPlanner:
                     vuln_files, full_analysis=self.full_analysis
                 )
             selected_set = set(selected)
-            for path in vuln_files:
-                if path not in selected_set:
-                    suppressed.append(
-                        {
-                            "vuln_path": path,
-                            "vuln_id": _extract_vuln_id(path),
-                            "reason": "filtered by stage5 selection policy",
-                        }
-                    )
+            suppressed = [
+                {
+                    "vuln_path": path,
+                    "vuln_id": _extract_vuln_id(path),
+                    "reason": "filtered by stage5 selection policy",
+                }
+                for path in vuln_files
+                if path not in selected_set
+            ]
             self._stage5_selected = selected
             self._stage5_selection_computed = True
+        return self._stage5_selected or [], suppressed
 
-        selected = self._stage5_selected or []
+    @staticmethod
+    def _stage5_deps(view: BlackboardView) -> tuple[str, ...]:
+        if "stage4:dedupe" in view.completed_keys:
+            return ("stage4:dedupe",)
+        if "stage4" in view.completed_keys:
+            return ("stage4",)
+        return ()
+
+    def _plan_stage5_fine(self, view: BlackboardView) -> PlannerDecision | None:
+        known = self._known_keys(view)
+        selected, suppressed = self._resolve_stage5_selection(view)
         repro_intents: list[Intent] = []
         repro_keys: list[str] = []
-        stage5_deps: tuple[str, ...] = (
-            ("stage4:dedupe",)
-            if "stage4:dedupe" in view.completed_keys
-            else (("stage4",) if "stage4" in view.completed_keys else ())
-        )
+        stage5_deps = self._stage5_deps(view)
         for vuln_path in selected:
             vuln_id = _extract_vuln_id(vuln_path)
             key = f"stage5:{vuln_id}"
@@ -655,49 +665,7 @@ class DynamicPlanner(FineGrainedPlanner):
             return (source_work_item,)
         return ()
 
-    def next(self, view: BlackboardView) -> PlannerDecision:
-        # Stages 0, 1, 2 are always coarse.
-        for kind, stage, deps in (
-            ("setup", 0, ()),
-            ("context", 1, ("stage0",)),
-            ("decompose", 2, ("stage1",)),
-        ):
-            step = self._coarse_stage_step(view, kind, stage, depends_on=deps)
-            if step is not None:
-                return step
-
-        # Stage 3: fine-grained per-AU hunt + dynamic trace_flow/split_au.
-        if 3 not in self.fine_stages:
-            step = self._coarse_stage_step(view, "hunt", 3, depends_on=("stage2",))
-            if step is not None:
-                return step
-        else:
-            step = self._plan_stage3_fine(view)
-            if step is not None:
-                return step
-
-        # Stage 4: fine-grained per-finding evaluate + dynamic variants + dedupe.
-        if 4 not in self.fine_stages:
-            deps = ("stage3",) if 3 not in self.fine_stages else ()
-            step = self._coarse_stage_step(view, "evaluate", 4, depends_on=deps)
-            if step is not None:
-                return step
-        else:
-            step = self._plan_stage4_fine(view)
-            if step is not None:
-                return step
-
-        # Stage 5: fine-grained per-vuln reproduce + dynamic retest.
-        if 5 not in self.fine_stages:
-            deps = ("stage4",) if 4 not in self.fine_stages else ("stage4:dedupe",)
-            step = self._coarse_stage_step(view, "reproduce", 5, depends_on=deps)
-            if step is not None:
-                return step
-        else:
-            step = self._plan_stage5_fine(view)
-            if step is not None:
-                return step
-
+    def _plan_stage6(self, view: BlackboardView) -> PlannerDecision:
         # Stage 6: coarse disclose depending on all completed Stage 5 items
         # (both reproduce and retest) and handing off all Stage 5 artifacts.
         if 5 not in self.fine_stages:
@@ -1236,42 +1204,9 @@ class DynamicPlanner(FineGrainedPlanner):
 
     def _plan_stage5_fine(self, view: BlackboardView) -> PlannerDecision | None:
         known = self._known_keys(view)
-        suppressed: list[dict[str, Any]] = []
-
-        if not self._stage5_selection_computed:
-            if "stage4:dedupe" in view.artifacts_by_key:
-                vuln_files = list(view.artifacts_by_key["stage4:dedupe"])
-            elif "stage4" in view.artifacts_by_key:
-                vuln_files = list(view.artifacts_by_key["stage4"])
-            else:
-                vuln_files = list(view.artifacts_for_stage(4))
-
-            if self._select_stage5 is not None:
-                selected = list(self._select_stage5(vuln_files))
-            else:
-                selected = select_stage5_vulnerabilities(
-                    vuln_files, full_analysis=self.full_analysis
-                )
-            selected_set = set(selected)
-            for path in vuln_files:
-                if path not in selected_set:
-                    suppressed.append(
-                        {
-                            "vuln_path": path,
-                            "vuln_id": _extract_vuln_id(path),
-                            "reason": "filtered by stage5 selection policy",
-                        }
-                    )
-            self._stage5_selected = selected
-            self._stage5_selection_computed = True
-
-        selected = self._stage5_selected or []
+        selected, suppressed = self._resolve_stage5_selection(view)
         repro_intents: list[Intent] = []
-        stage5_deps: tuple[str, ...] = (
-            ("stage4:dedupe",)
-            if "stage4:dedupe" in view.completed_keys
-            else (("stage4",) if "stage4" in view.completed_keys else ())
-        )
+        stage5_deps = self._stage5_deps(view)
         for vuln_path in selected:
             vuln_id = _extract_vuln_id(vuln_path)
             self._vuln_paths[vuln_id] = vuln_path
@@ -1482,19 +1417,21 @@ class DynamicPlanner(FineGrainedPlanner):
 
         # 2. Failed or dropped Stage 5 reproduce/retest items.
         ordered_keys = list(self._emitted_stage5_keys)
-        for item in stage5_items:
-            if item.work_item_id not in self._emitted_stage5_set:
-                ordered_keys.append(item.work_item_id)
+        ordered_keys.extend(
+            item.work_item_id
+            for item in stage5_items
+            if item.work_item_id not in self._emitted_stage5_set
+        )
 
         for key in ordered_keys:
             if key not in view.failed_keys and key not in view.dropped_keys:
                 continue
             if key in self._checked_retest_parents:
                 continue
-            item = view.items.get(key)
-            if item is None or item.kind not in {"reproduce", "retest"}:
+            failed_item = view.items.get(key)
+            if failed_item is None or failed_item.kind not in {"reproduce", "retest"}:
                 continue
-            vuln_id = item.subject_id
+            vuln_id = failed_item.subject_id
             vuln_items = items_by_vuln.get(vuln_id, [])
             if any(
                 it.work_item_id in view.completed_keys

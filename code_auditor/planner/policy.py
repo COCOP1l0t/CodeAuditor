@@ -36,11 +36,11 @@ class DispatchPolicy:
         self.budget = budget
 
     def evaluate(self, intent: Intent, view: object) -> GateDecision:
-        completed_keys = getattr(view, "completed_keys", frozenset())
-        dropped_keys = getattr(view, "dropped_keys", frozenset())
-        failed_keys = getattr(view, "failed_keys", frozenset())
-        running_keys = getattr(view, "running_keys", frozenset())
-        completed_intents = getattr(view, "completed_intents", frozenset())
+        completed_keys: frozenset[str] = getattr(view, "completed_keys", frozenset())
+        dropped_keys: frozenset[str] = getattr(view, "dropped_keys", frozenset())
+        failed_keys: frozenset[str] = getattr(view, "failed_keys", frozenset())
+        running_keys: frozenset[str] = getattr(view, "running_keys", frozenset())
+        completed_intents: frozenset[str] = getattr(view, "completed_intents", frozenset())
         items = getattr(view, "items", {})
 
         if intent.idempotency_key in completed_keys:

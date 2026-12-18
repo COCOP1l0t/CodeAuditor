@@ -93,7 +93,7 @@ def test_runtime_write_boundary_and_durable_record(scratch):
     assert scratch.control_dir is not None
     completed = subprocess.run(
         [scratch.wrapper_path("claude"), "check", str(secret), str(scratch.control_dir), str(os.getuid())],
-        env=_env(scratch, "integration-exit"), capture_output=True, text=True, timeout=45,
+        env=_env(scratch, "integration-exit"), capture_output=True, text=True, timeout=45, check=False,
     )
     assert completed.returncode == 7, completed.stderr
     assert (scratch.root / "benign-output").read_text() == "sandbox-ok\n"

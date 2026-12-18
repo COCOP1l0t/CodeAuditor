@@ -286,7 +286,7 @@ def _safe_mirror_path(
 
     if candidate in used_paths:
         digest = hashlib.sha256(file_path.encode("utf-8", errors="replace")).hexdigest()[:8]
-        stem = candidate.name[:-3] if candidate.name.endswith(".md") else candidate.name
+        stem = candidate.name.removesuffix(".md")
         candidate = (candidate.parent / f"{stem}-{digest}.md").resolve()
 
     used_paths.add(candidate)

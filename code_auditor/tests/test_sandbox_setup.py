@@ -144,7 +144,7 @@ def test_validation_failure_or_concurrent_edit_does_not_overwrite(tmp_path, monk
 def test_installer_and_configuration_default_to_preview(tmp_path):
     destination = tmp_path / "gvisor"
     result = subprocess.run([sys.executable, str(SCRIPTS / "install-gvisor.py"),
-                             "--destination", str(destination)], capture_output=True, text=True)
+                             "--destination", str(destination)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert "Preview only" in result.stdout
     assert not destination.exists()
@@ -153,7 +153,7 @@ def test_installer_and_configuration_default_to_preview(tmp_path):
     runsc.chmod(0o755)
     config = tmp_path / "new/daemon.json"
     result = subprocess.run([sys.executable, str(SCRIPTS / "configure-gvisor.py"),
-                             "--runsc", str(runsc), "--config", str(config)], capture_output=True, text=True)
+                             "--runsc", str(runsc), "--config", str(config)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert "Preview only" in result.stdout
     assert not config.parent.exists()

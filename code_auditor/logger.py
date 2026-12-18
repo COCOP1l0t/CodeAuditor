@@ -5,7 +5,7 @@ import logging
 from rich.console import Console
 from rich.text import Text
 
-_configured = False
+_LOGGING_STATE = {"configured": False}
 _FORMATTER = logging.Formatter()
 
 LEVEL_STYLES = {
@@ -52,17 +52,16 @@ class _ConsoleLogHandler(logging.Handler):
 
 
 def configure_logging(level: str) -> None:
-    global _configured
     root = logging.getLogger("code_auditor")
     root.handlers.clear()
     handler = _ConsoleLogHandler()
     handler.setLevel(getattr(logging, level.upper(), logging.INFO))
     root.addHandler(handler)
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
-    _configured = True
+    _LOGGING_STATE["configured"] = True
 
 
 def get_logger(name: str) -> logging.Logger:
-    if not _configured:
+    if not _LOGGING_STATE["configured"]:
         configure_logging("INFO")
     return logging.getLogger(f"code_auditor.{name}")

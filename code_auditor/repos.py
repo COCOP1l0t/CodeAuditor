@@ -322,6 +322,7 @@ def ensure_repo_sync(url: str, repos_dir: str = DEFAULT_REPOS_DIR) -> str:
                 text=True,
                 env=_clone_env(),
                 timeout=CLONE_TIMEOUT_SECONDS,
+                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             shutil.rmtree(dest, ignore_errors=True)
@@ -348,6 +349,7 @@ def _git(target: str, *args: str, timeout: int = 15) -> str | None:
             text=True,
             timeout=timeout,
             env=current_audit_subprocess_env(),
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

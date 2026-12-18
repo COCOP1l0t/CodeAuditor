@@ -83,32 +83,55 @@ Build source and wheel distributions with `uv build`.
 
 ```
 code_auditor/
-├── __main__.py          # Web server and maintenance-command entry point
-├── config.py            # AuditConfig, AnalysisUnit, ValidationIssue dataclasses
-├── contracts.py         # canonical Stage 3/4 JSON field contracts
-├── layout.py            # canonical stage directory/artifact paths
-├── stage_runtime.py     # shared validation/repair/checkpoint/stage lifecycle
-├── stage_state.py       # persisted `.stage-state.json` lifecycle state
-├── disclosures.py       # Stable Disclosure identity + email metadata helpers
-├── reproduction_review.py # Latest-source retest analysis + bounded local draft
-├── db.py                # SQLite audit history: AuditStore, schema, output-dir scanner,
-│                        #   AU persistence/reuse (seed_analysis_units)
-├── orchestrator.py      # Sequential stage runner
-├── agent.py             # claude-code-sdk wrapper + validation retry loop
-├── trajectory.py        # ATIF v1.7 trajectory capture: event mapping, redaction,
-│                        #   blob spill, validator, run/child document layout
-├── prompts.py           # load_prompt() with __KEY__ substitution
-├── checkpoint.py        # File/marker-based checkpoint/resume
-├── repos.py             # Git URL → ~/.code_auditor/repo/ mirror (clone + reuse)
-├── logger.py            # stdlib logging wrapper
-├── utils.py             # run_parallel_limited, file helpers, severity sort
-├── stages/              # stage0–stage6 (one file per stage)
-├── parsing/             # stage2.py — extract structured data from agent output
-├── validation/          # common.py + stage1–stage6 — validate agent output format
-├── web/                 # FastAPI Web UI: server.py endpoints, job.py multi-job
-│                        #   registry (per-job EventBus, same-repo mutex, concurrency cap),
-│                        #   progress.py EventBus/SSE + ContextVar log routing + progress
-│                        #   reporter, static/ vanilla-JS page
+├── __main__.py            # Web server and maintenance-command entry point
+├── config.py              # AuditConfig, AnalysisUnit, ValidationIssue dataclasses
+├── contracts.py           # canonical Stage 3/4 JSON field contracts
+├── cvss.py                # CVSS v3.1 vector/score consistency checks
+├── layout.py              # canonical stage directory/artifact paths
+├── stage_runtime.py       # shared validation/repair/checkpoint/stage lifecycle
+├── stage_state.py         # persisted `.stage-state.json` lifecycle state
+├── disclosures.py         # stable Disclosure identity + email metadata helpers
+├── submission_policy.py   # SECURITY.md submission-policy detection & enforcement
+├── semantic_dedupe.py     # Stage 4/6 semantic deduplication helpers
+├── poc_artifacts.py       # Stage 5 trigger-graph, ASan report, and path validators
+├── poc_backfill.py        # commit-pinned PoC recovery maintenance command
+├── retention.py           # retained artifact manifest v1/v2 validation & export
+├── review_cleanup.py      # retention/cleanup inspection & purge tooling
+├── reproduction_review.py # latest-source retest analysis + bounded local draft
+├── reproduction_status.py # Stage 5 reproduction status parser/predicates
+├── observations.py        # shared cross-worker observations & markdown mirror
+├── db.py                  # SQLite audit history: AuditStore, runs, disclosures, reproductions
+├── db_constants.py        # shared run status and run kind constants
+├── db_schema.py           # SQLite DDL schema and incremental migration definitions
+├── db_scan.py             # output-dir artifact scanning, target_key, trajectory pruning
+├── db_planner.py          # AuditStore mixin for planner journal, observations, outbox, metrics
+├── secret_cipher.py       # Fernet at-rest encryption for provider API keys
+├── orchestrator.py        # audit stage runner (legacy, static, fine, dynamic planners)
+├── planner/               # planner-worker architecture: planner, scheduler, blackboard,
+│                          #   adapters, budget, policy, model_pool, outbox, replay
+├── agent.py               # Claude/Codex SDK wrapper + validation retry loop
+├── agent_runtime.py       # subprocess tracking & agent process marker isolation
+├── sandbox.py             # Docker/gVisor scratch sandbox for Stage 5/6 execution
+├── sandbox_records.py     # host-side container execution records
+├── runtime_capabilities.py # Docker/sandbox runtime preflight capability checks
+├── process_supervisor/    # POSIX/Windows process-group/Job-Object supervisors
+├── process_tree.py        # live process-tree snapshots for Web run detail view
+├── secure_fs/             # POSIX/Windows private-file & regular-file checks
+├── trajectory.py          # ATIF v1.7 trajectory capture: event mapping, redaction,
+│                          #   blob spill, validator, run/child document layout
+├── prompts.py             # load_prompt() with __KEY__ substitution
+├── checkpoint.py          # file/marker-based checkpoint/resume
+├── repos.py               # Git URL → ~/.code_auditor/repo/ mirror (clone + reuse)
+├── wiki.py / wikis.py     # local Wiki discovery and stage context injection
+├── logger.py              # stdlib logging wrapper
+├── utils.py               # run_parallel_limited, file helpers, severity sort
+├── stages/                # stage0–stage6 (one file per stage)
+├── parsing/               # stage2.py — extract structured data from agent output
+├── validation/            # common.py + stage1–stage6 — validate agent output format
+├── web/                   # FastAPI Web UI: server.py endpoints, job.py multi-job
+│                          #   registry (per-job EventBus, same-repo mutex, concurrency cap),
+│                          #   progress.py EventBus/SSE + ContextVar log routing,
+│                          #   terminal/ POSIX/Windows PTY bridges, static/ vanilla-JS UI
 └── tests/
-code_auditor/prompts/    # stage1.md–stage6.md — prompt templates with __KEY__ placeholders
+code_auditor/prompts/      # stage1.md–stage6.md — prompt templates with __KEY__ placeholders
 ```

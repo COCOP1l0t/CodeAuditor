@@ -14,7 +14,7 @@ async def test_resumed_setup_does_not_update_pinned_checkout(
     output = tmp_path / "results" / "audit-output-pinned"
     (target / ".git").mkdir(parents=True)
     pulls = []
-    monkeypatch.setattr(stage0, "_git_pull", lambda path: pulls.append(path))
+    monkeypatch.setattr(stage0, "_git_pull", pulls.append)
 
     await stage0.run_setup(
         AuditConfig(
@@ -35,7 +35,7 @@ async def test_fresh_setup_still_updates_git_checkout(tmp_path, monkeypatch) -> 
     output = tmp_path / "results" / "audit-output-new"
     (target / ".git").mkdir(parents=True)
     pulls = []
-    monkeypatch.setattr(stage0, "_git_pull", lambda path: pulls.append(path))
+    monkeypatch.setattr(stage0, "_git_pull", pulls.append)
 
     await stage0.run_setup(AuditConfig(target=str(target), output_dir=str(output)))
 

@@ -37,7 +37,7 @@ def verify(runtime: str) -> int:
         result = subprocess.run([
             sys.executable, "-m", "pytest", "-q", "-rs", "--tb=short",
             f"--junitxml={report}", *tests,
-        ], cwd=REPOSITORY, env={**os.environ, "CODE_AUDITOR_RUN_SANDBOX_TESTS": "1"})
+        ], cwd=REPOSITORY, env={**os.environ, "CODE_AUDITOR_RUN_SANDBOX_TESTS": "1"}, check=False)
         if result.returncode:
             return result.returncode
         cases = ET.parse(report).getroot().findall(".//testcase")

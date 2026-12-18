@@ -10,10 +10,10 @@ import shutil
 import stat
 import subprocess
 import time
+from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
-from collections.abc import Callable, Coroutine
 from uuid import uuid4
 
 from .agent_runtime import (
@@ -33,7 +33,12 @@ from .trajectory import (
     child_trajectory_path,
     relative_trajectory_path,
 )
-from .utils import extract_json_object, format_validation_issues, record_agent_usage
+from .utils import (
+    callable_accepts_kwarg,
+    extract_json_object,
+    format_validation_issues,
+    record_agent_usage,
+)
 
 if TYPE_CHECKING:
     from .sandbox import DockerScratch
@@ -50,8 +55,8 @@ AGENT_NOISY_SYSTEM_EVENTS = {
     "thinking_tokens": "Reasoning in progress",
     "task_progress": "Task progress active",
 }
-_claude_sdk_patched = False
-_modern_claude_sdk_patched = False
+_CLAUDE_SDK_PATCHED_ATTR = "_code_auditor_claude_sdk_patched"
+_MODERN_CLAUDE_SDK_PATCHED_ATTR = "_code_auditor_modern_claude_sdk_patched"
 _CODEX_SERVICE_TIER_COMPAT_ATTR = "_code_auditor_service_tier_compat"
 
 logger = get_logger("agent")
@@ -229,7 +234,10 @@ async def _await_agent_with_semantic_timeout(
             try:
                 await asyncio.wait_for(agent_task, timeout=30)
             except asyncio.CancelledError:
-                pass
+                # Re-raise external cancellation of the caller rather than
+                # misreporting it as a semantic status-check completion.
+                if not agent_task.cancelled():
+                    raise
             except TimeoutError:
                 logger.warning("Agent task did not exit after semantic status-check kill: %s", log_file)
 
@@ -308,25 +316,24 @@ def _patch_claude_sdk(sdk_client, mp, process_error, transport):  # type: ignore
                 ) from exc
             raise
 
+    setattr(patched_connect, _CLAUDE_SDK_PATCHED_ATTR, True)
     transport.SubprocessCLITransport.connect = patched_connect
     transport.SubprocessCLITransport._read_messages_impl = patched_read_messages_impl
 
 
 def _load_claude_sdk():  # type: ignore[no-untyped-def]
-    global _claude_sdk_patched, _modern_claude_sdk_patched
     try:
         from claude_agent_sdk import ClaudeAgentOptions, query
         from claude_agent_sdk._internal.transport import subprocess_cli as transport
 
-        if not _modern_claude_sdk_patched:
-            original_connect = transport.SubprocessCLITransport.connect
-
+        original_connect = transport.SubprocessCLITransport.connect
+        if not getattr(original_connect, _MODERN_CLAUDE_SDK_PATCHED_ATTR, False):
             async def connect_and_register(self):  # type: ignore[no-untyped-def]
                 await original_connect(self)
                 _register_current_agent_process(getattr(self, "_process", None))
 
+            setattr(connect_and_register, _MODERN_CLAUDE_SDK_PATCHED_ATTR, True)
             transport.SubprocessCLITransport.connect = connect_and_register
-            _modern_claude_sdk_patched = True
         return ClaudeAgentOptions, query
     except ImportError:
         pass
@@ -343,25 +350,48 @@ def _load_claude_sdk():  # type: ignore[no-untyped-def]
             "Install project dependencies before selecting the Claude backend."
         ) from exc
 
-    if not _claude_sdk_patched:
+    if not getattr(transport.SubprocessCLITransport.connect, _CLAUDE_SDK_PATCHED_ATTR, False):
         _patch_claude_sdk(sdk_client, mp, ProcessError, transport)
-        _claude_sdk_patched = True
 
     return ClaudeCodeOptions, query
 
 
 def _accepts_keyword(callable_object: object, name: str) -> bool:
-    if not callable(callable_object):
-        return False
+    return callable_accepts_kwarg(callable_object, name)
+
+
+@contextlib.contextmanager
+def _managed_agent_log(log_file: str | None) -> Iterator[TextIO | None]:
+    log_fh = _open_agent_log(log_file)
     try:
-        parameters = inspect.signature(callable_object).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(
-        parameter.name == name
-        or parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters
-    )
+        yield log_fh
+    finally:
+        if log_fh and not log_fh.closed:
+            log_fh.close()
+
+
+async def _announce_invocation_started(
+    callback: Callable[[], Any] | None,
+) -> None:
+    if callback is None:
+        return
+    started = callback()
+    if inspect.isawaitable(started):
+        await started
+
+
+def _capture_trajectory_safely(
+    handler: Callable[..., Any],
+    item: Any,
+    *,
+    model: str | None,
+    label: str,
+) -> None:
+    try:
+        handler(item, model=model)
+    except Exception as exc:
+        # Capture is observational: one unmappable event must not abort the backend call.
+        logger.warning("Trajectory capture skipped one %s: %s", label, exc)
 
 
 def _custom_provider_values(config: AuditConfig) -> tuple[str, str]:
@@ -808,36 +838,30 @@ async def _run_claude_agent(
         )
     options = ClaudeCodeOptions(**option_values)
 
-    log_fh = _open_agent_log(log_file)
-
-    try:
+    with _managed_agent_log(log_file) as log_fh:
         async def collect_messages(parts: list[str]) -> str:
             token = _AGENT_PROCESS_REGISTRAR.set(run_control.register_process)
             tool_names: dict[str, str] = {}
             last_system_activity_at: dict[str, float] = {}
-            result_error: list[bool] = []
+            result_error = False
             announced = False
             try:
                 async for message in query(prompt=prompt, options=options):
                     if message is None:
                         continue
                     if recorder is not None:
-                        try:
-                            recorder.on_claude_message(message, model=selected_model)
-                        except Exception as exc:
-                            # Capture is observational: one unmappable message
-                            # must not abort the backend call.
-                            logger.warning(
-                                "Trajectory capture skipped one message: %s", exc
-                            )
+                        _capture_trajectory_safely(
+                            recorder.on_claude_message,
+                            message,
+                            model=selected_model,
+                            label="message",
+                        )
                     if not announced and on_invocation_started is not None:
                         # First real feedback from the provider: only now has
                         # this backend/model actually been used. A request the
                         # provider rejected outright never reaches this point.
                         announced = True
-                        started = on_invocation_started()
-                        if inspect.isawaitable(started):
-                            await started
+                        await _announce_invocation_started(on_invocation_started)
                     content = getattr(message, "content", None)
                     if isinstance(content, list):
                         for block in content:
@@ -929,25 +953,15 @@ async def _run_claude_agent(
                         if turns is not None:
                             result_parts.append(f"turns={turns}")
                         if duration_ms is not None:
-                            result_parts.append(
-                                f"duration={float(duration_ms) / 1000:.1f}s"
-                            )
+                            with contextlib.suppress(TypeError, ValueError):
+                                result_parts.append(
+                                    f"duration={float(duration_ms) / 1000:.1f}s"
+                                )
                         _record_agent_activity(
                             log_fh, " ".join(result_parts)
                         )
                         if is_error:
-                            result_error.append(True)
-                if result_error:
-                    # An error ResultMessage (e.g. API 429 quota
-                    # exhaustion) must not be treated as success:
-                    # callers would mark the task complete and skip it
-                    # on resume with no usable output.
-                    tail = _compact_agent_activity(" ".join(parts), 500)
-                    raise RuntimeError(
-                        "Agent ended with an error result: "
-                        + (tail or "no error output")
-                    )
-                return "\n".join(parts)
+                            result_error = True
             except Exception as exc:
                 if result_error:
                     # The SDK often raises a ProcessError carrying a
@@ -963,14 +977,22 @@ async def _run_claude_agent(
             finally:
                 _AGENT_PROCESS_REGISTRAR.reset(token)
 
+            if result_error:
+                # An error ResultMessage (e.g. API 429 quota exhaustion) must
+                # not be treated as success: callers would mark the task
+                # complete and skip it on resume with no usable output.
+                tail = _compact_agent_activity(" ".join(parts), 500)
+                raise RuntimeError(
+                    "Agent ended with an error result: "
+                    + (tail or "no error output")
+                )
+            return "\n".join(parts)
+
         async def attempt() -> str:
             text_parts: list[str] = []
             return await collect_messages(text_parts)
 
         return await _run_with_retries(attempt, log_fh, label="Agent")
-    finally:
-        if log_fh and not log_fh.closed:
-            log_fh.close()
 
 
 def _codex_usage_dict(payload: Any) -> dict[str, Any] | None:
@@ -1056,9 +1078,8 @@ async def _run_codex_agent(
             else {"type": "dangerFullAccess"}
         )
 
-    log_fh = _open_agent_log(log_file)
     run_control = run_control or _AgentRunControl()
-    try:
+    with _managed_agent_log(log_file) as log_fh:
         async def run_codex_turn() -> str:
             app_server_values: dict[str, Any] = {
                 "codex_bin": codex_bin,
@@ -1129,22 +1150,21 @@ async def _run_codex_agent(
                 text_parts: list[str] = []
                 token_usage: dict[str, Any] | None = None
                 announced = False
+                stream_failed = False
                 try:
                     async for event in stream:
                         payload = event.payload
                         if recorder is not None:
-                            try:
-                                recorder.on_codex_event(event, model=selected_model)
-                            except Exception as exc:
-                                logger.warning(
-                                    "Trajectory capture skipped one event: %s", exc
-                                )
+                            _capture_trajectory_safely(
+                                recorder.on_codex_event,
+                                event,
+                                model=selected_model,
+                                label="event",
+                            )
                         if not announced and on_invocation_started is not None:
                             # First event of the turn: the model is answering.
                             announced = True
-                            started = on_invocation_started()
-                            if inspect.isawaitable(started):
-                                await started
+                            await _announce_invocation_started(on_invocation_started)
                         if event.method.lower().endswith("tokenusage/updated"):
                             token_usage = _codex_usage_dict(payload) or token_usage
                         activity = _codex_item_activity(
@@ -1168,8 +1188,20 @@ async def _run_codex_agent(
                             and getattr(getattr(payload, "turn", None), "id", None) == turn.id
                         ):
                             completed = payload
+                except BaseException:
+                    stream_failed = True
+                    raise
                 finally:
-                    await stream.aclose()
+                    try:
+                        await stream.aclose()
+                    except Exception as close_exc:
+                        if stream_failed:
+                            logger.debug(
+                                "Codex stream close failed while handling an error: %s",
+                                close_exc,
+                            )
+                        else:
+                            raise
 
                 if completed is None:
                     raise RuntimeError("turn completed event not received")
@@ -1205,9 +1237,6 @@ async def _run_codex_agent(
                 return "".join(text_parts)
 
         return await _run_with_retries(run_codex_turn, log_fh, label="Codex agent")
-    finally:
-        if log_fh and not log_fh.closed:
-            log_fh.close()
 
 
 async def run_agent(
@@ -1302,36 +1331,25 @@ async def run_agent(
                 logger.warning("Failed to publish live agent usage history: %s", exc)
 
     try:
-        if invocation_config.backend == "codex":
-            agent_call = _run_codex_agent(
-                prompt,
-                invocation_config,
-                cwd,
-                allowed_tools=allowed_tools,
-                max_turns=max_turns,
-                model=model,
-                effort=effort,
-                log_file=log_file,
-                run_control=run_control,
-                sandbox=sandbox,
-                on_invocation_started=register_used_backend_and_model,
-                recorder=recorder,
-            )
-        else:
-            agent_call = _run_claude_agent(
-                prompt,
-                invocation_config,
-                cwd,
-                allowed_tools=allowed_tools,
-                max_turns=max_turns,
-                model=model,
-                effort=effort,
-                log_file=log_file,
-                run_control=run_control,
-                sandbox=sandbox,
-                on_invocation_started=register_used_backend_and_model,
-                recorder=recorder,
-            )
+        runner = (
+            _run_codex_agent
+            if invocation_config.backend == "codex"
+            else _run_claude_agent
+        )
+        agent_call = runner(
+            prompt,
+            invocation_config,
+            cwd,
+            allowed_tools=allowed_tools,
+            max_turns=max_turns,
+            model=model,
+            effort=effort,
+            log_file=log_file,
+            run_control=run_control,
+            sandbox=sandbox,
+            on_invocation_started=register_used_backend_and_model,
+            recorder=recorder,
+        )
 
         result = await _await_agent_with_semantic_timeout(
             agent_call,

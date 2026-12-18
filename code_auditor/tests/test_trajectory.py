@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -897,3 +898,47 @@ def test_common_cloud_and_scm_credentials_are_redacted() -> None:
     assert "xoxb-" not in redacted
     assert "MIIEowIBAAKCAQEA" not in redacted
     assert redacted.count("[REDACTED]") >= 4
+
+
+def test_validate_trajectory_handles_non_list_subagent_trajectories_and_bool_step_ids() -> None:
+    doc = {
+        "schema_version": SCHEMA_VERSION,
+        "agent": {"name": "claude", "version": "1.0"},
+        "steps": [
+            {"step_id": True, "source": "agent", "message": "hi", "llm_call_count": False}
+        ],
+        "subagent_trajectories": 123,
+    }
+    problems = validate_trajectory(doc)
+    assert any("subagent_trajectories must be an array" in p for p in problems)
+    assert any("step_id" in p for p in problems)
+    assert any("llm_call_count must be an integer" in p for p in problems)
+
+
+def test_codex_item_completed_agent_message_without_deltas_is_captured() -> None:
+    recorder = TrajectoryRecorder(agent_name="codex")
+    recorder.user("audit this")
+    item = SimpleNamespace(id="msg-1", type="agentMessage", text="Final finding summary")
+    recorder.on_codex_event(
+        SimpleNamespace(method="item/completed", payload=SimpleNamespace(item=item))
+    )
+    recorder.on_codex_event(
+        SimpleNamespace(method="turn/completed", payload=SimpleNamespace(turn=None))
+    )
+    messages = [step["message"] for step in recorder.to_dict()["steps"] if step["source"] == "agent"]
+    assert "Final finding summary" in messages
+
+
+def test_deterministic_step_does_not_clobber_last_agent_step_for_metrics(tmp_path: Path) -> None:
+    recorder = TrajectoryRecorder(agent_name="codex")
+    recorder.user("go")
+    llm_step = recorder.agent_step(message="thinking")
+    recorder.agent_step(message="", llm_call_count=0)
+    recorder.record_usage({"input_tokens": 100, "output_tokens": 25}, cost_usd=0.01)
+    assert recorder.to_dict()["steps"][llm_step - 1]["metrics"]["prompt_tokens"] == 100
+
+    path = tmp_path / "t.json"
+    recorder.write(path)
+    loaded = TrajectoryRecorder.load(path)
+    assert loaded is not None
+    assert loaded._last_agent_step == llm_step

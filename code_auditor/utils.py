@@ -6,7 +6,7 @@ import inspect
 import json
 import os
 import re
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -121,8 +121,8 @@ async def run_parallel_limited[T, R](
 
 
 def collect_parallel_results[T, R](
-    results: list[tuple[str, R | None, Exception | None]],
-    items: list[T],
+    results: Sequence[tuple[str, R | None, BaseException | None]],
+    items: Sequence[T],
     *,
     stage: str,
     config: Any,
@@ -145,6 +145,25 @@ def collect_parallel_results[T, R](
         if value:
             collected.append(value)
     return collected
+
+
+def callable_accepts_kwarg(callable_object: object, name: str) -> bool:
+    """Return whether ``callable_object`` accepts keyword argument ``name``."""
+    if not callable(callable_object):
+        return False
+    try:
+        parameters = inspect.signature(callable_object).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for parameter in parameters:
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if parameter.name == name and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def natural_sort_key(s: str) -> list[int | str]:

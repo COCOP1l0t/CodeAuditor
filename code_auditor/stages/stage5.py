@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import shutil
+from typing import TypedDict
 
 from ..agent import run_agent
 from ..checkpoint import CheckpointManager
@@ -25,7 +26,7 @@ from ..retention import (
     secure_generated_manifest_mode,
 )
 from ..sandbox import DockerScratch, docker_scratch
-from ..stage_runtime import finalize_checkpoint, repair_until_valid
+from ..stage_runtime import ProgressReporter, finalize_checkpoint, repair_until_valid
 from ..utils import collect_parallel_results, format_validation_issues, run_parallel_limited
 from ..validation.stage5 import validate_stage5_trigger_graph
 from ..wiki import build_wiki_context
@@ -38,12 +39,20 @@ _MAX_TURNS = 500
 _DEFAULT_EFFORT = "medium"
 
 
+class _PocAgentKwargs(TypedDict):
+    cwd: str
+    model: str
+    effort: str
+    log_file: str
+    sandbox: DockerScratch | None
+
+
 def _poc_agent_kwargs(
     config: AuditConfig,
     poc_target: str,
     log_file: str,
     sandbox: DockerScratch | None,
-) -> dict[str, object]:
+) -> _PocAgentKwargs:
     """Agent options shared by every Stage 5 invocation.
 
     ``model`` is resolved fresh on each call: the local CLI configuration is
@@ -56,6 +65,17 @@ def _poc_agent_kwargs(
         "log_file": log_file,
         "sandbox": sandbox,
     }
+
+
+def _reproduction_reference_context(reference_path: object) -> str:
+    return (
+        "This is a latest-source retest. The prior retained Disclosure/PoC "
+        f"is available read-only at `{reference_path}`. "
+        "Run its portable reproducer first when present, then make only "
+        "compatibility changes needed to test the same root cause on the "
+        "pinned source revision. Do not treat an old harness failure as "
+        "proof that the vulnerability was fixed."
+    )
 
 
 def _task_key(vuln_id: str) -> str:
@@ -160,6 +180,7 @@ async def _run_reproduce(
         "This is a fresh audit reproduction. No earlier Disclosure package "
         "was supplied; develop and verify the PoC from the finding."
     )
+    scratch_cm: contextlib.AbstractAsyncContextManager[DockerScratch | None]
     if config.sandbox_enabled:
         identity = capture_repo_identity(config.target)
         source_commit = config.poc_source_commit or identity.get("commit") or ""
@@ -184,23 +205,10 @@ async def _run_reproduce(
                     config.reproduction_reference_dir,
                     "previous-disclosure",
                 )
-                reproduction_context = (
-                    "This is a latest-source retest. The prior retained "
-                    f"Disclosure/PoC is available read-only at `{reference}`. "
-                    "Run its portable reproducer first when present, then make "
-                    "only compatibility changes needed to test the same root "
-                    "cause on the pinned source revision. Do not treat an old "
-                    "harness failure as proof that the vulnerability was fixed."
-                )
-
-        if config.reproduction_reference_dir and sandbox is None:
-            reproduction_context = (
-                "This is a latest-source retest. The prior retained Disclosure/PoC "
-                f"is available read-only at `{config.reproduction_reference_dir}`. "
-                "Run its portable reproducer first when present, then make only "
-                "compatibility changes needed to test the same root cause on the "
-                "pinned source revision. Do not treat an old harness failure as "
-                "proof that the vulnerability was fixed."
+                reproduction_context = _reproduction_reference_context(reference)
+        elif config.reproduction_reference_dir:
+            reproduction_context = _reproduction_reference_context(
+                config.reproduction_reference_dir
             )
 
         poc_target = work_config.poc_worktree or work_config.target
@@ -408,7 +416,7 @@ async def run_stage5(
     vuln_files: list[str],
     config: AuditConfig,
     checkpoint: CheckpointManager,
-    progress: object | None = None,
+    progress: ProgressReporter | None = None,
 ) -> list[str]:
     """Run PoC reproduction for each verified vulnerability in parallel."""
     if not vuln_files:

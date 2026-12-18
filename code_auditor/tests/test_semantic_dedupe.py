@@ -6,11 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from code_auditor.checkpoint import CheckpointManager
 from code_auditor.config import AuditConfig
 from code_auditor.disclosures import build_dedupe_key
 from code_auditor.semantic_dedupe import (
-    DedupeCandidate,
     candidate_from_finding,
     filter_semantic_duplicates,
     write_dedupe_report,

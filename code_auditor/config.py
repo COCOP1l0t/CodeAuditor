@@ -4,7 +4,8 @@ import json
 import os
 import tomllib
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from typing import Any, Literal
+from collections.abc import Callable
 
 AgentBackend = Literal["claude", "codex"]
 ProviderMode = Literal["local", "custom"]
@@ -75,7 +76,7 @@ class AuditConfig:
     # filesystem paths but resolve backend/provider settings from the owning
     # Web job. ``run_agent`` snapshots these fields at invocation time so a
     # settings change affects the next call without mutating an in-flight one.
-    agent_settings_source: "AuditConfig | None" = field(default=None, repr=False)
+    agent_settings_source: AuditConfig | None = field(default=None, repr=False)
     target_au_count: int = UNLIMITED_AU_COUNT
     # Stage 5 defaults to Critical/High findings only. Explicitly enabling
     # full analysis reproduces every evaluated severity.
@@ -175,6 +176,8 @@ class AuditConfig:
     # CLI runs leave both unset; planner bookkeeping is then best-effort logs.
     planner_store: Any = field(default=None, repr=False)
     audit_run_id: int | None = field(default=None, repr=False)
+    # Runtime-only counter for the orchestrator's final Stage 6 progress row.
+    stage6_candidate_total: int = field(default=0, repr=False)
 
 
 def local_claude_model(

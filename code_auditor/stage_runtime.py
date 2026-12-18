@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from typing import Protocol
 
 from .checkpoint import CheckpointManager
 from .config import AuditConfig, ValidationIssue
@@ -57,12 +57,6 @@ def finalize_checkpoint(
         checkpoint.clear(task_key)
 
 
-def remove_invalid_files(paths: list[str]) -> None:
-    for path in paths:
-        with contextlib.suppress(OSError):
-            os.remove(path)
-
-
 def _record_trajectory_stage(
     config: AuditConfig, stage: int, description: str
 ) -> None:
@@ -73,6 +67,16 @@ def _record_trajectory_stage(
         root.system(f"Stage {stage}: {description}", extra={"stage": stage})
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("Could not record stage %d in the trajectory: %s", stage, exc)
+
+
+class ProgressReporter(Protocol):
+    def update(
+        self,
+        *,
+        items_done: int = 0,
+        items_total: int = 0,
+        detail: str = "",
+    ) -> None: ...
 
 
 @dataclass

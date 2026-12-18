@@ -168,6 +168,7 @@ async def run_reproduction_review(
     persistent_dir.mkdir(parents=True, exist_ok=True)
     previous_dir = candidate.get("reference_dir") or ""
 
+    scratch_cm: contextlib.AbstractAsyncContextManager[DockerScratch | None]
     if config.sandbox_enabled:
         scratch_cm = docker_scratch(
             config,

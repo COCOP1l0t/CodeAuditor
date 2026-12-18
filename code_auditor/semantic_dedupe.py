@@ -7,7 +7,8 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
+from collections.abc import Callable, Mapping, Sequence
 
 from .agent import run_agent
 from .config import AuditConfig
@@ -58,24 +59,33 @@ def candidate_from_finding(
     )
 
 
-def _entry_for(candidate: DedupeCandidate) -> dict[str, str]:
+def candidate_metadata_entry(
+    dedupe_key: str,
+    title: str,
+    finding: Mapping[str, Any],
+) -> dict[str, str]:
+    """Build the normalized metadata dict used for semantic deduplication."""
     return {
-        "dedupe_key": candidate.dedupe_key,
-        "title": candidate.title,
-        "location": single_line(candidate.finding.get("location")),
+        "dedupe_key": dedupe_key,
+        "title": title,
+        "location": single_line(finding.get("location")),
         "cwe": ", ".join(
-            display_list(
-                candidate.finding.get("cwe_id") or candidate.finding.get("cwe")
-            )
+            display_list(finding.get("cwe_id") or finding.get("cwe"))
         ),
         "vulnerability_class": ", ".join(
-            display_list(candidate.finding.get("vulnerability_class"))
+            display_list(finding.get("vulnerability_class"))
         ),
-        "trigger": single_line(candidate.finding.get("trigger")),
+        "trigger": single_line(finding.get("trigger")),
         "summary": single_line(
-            candidate.finding.get("summary") or candidate.finding.get("description")
+            finding.get("summary") or finding.get("description")
         ),
     }
+
+
+def _entry_for(candidate: DedupeCandidate) -> dict[str, str]:
+    return candidate_metadata_entry(
+        candidate.dedupe_key, candidate.title, candidate.finding
+    )
 
 
 def _safe_log_name(value: str) -> str:

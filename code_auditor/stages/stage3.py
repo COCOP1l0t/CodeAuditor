@@ -6,11 +6,11 @@ from contextlib import suppress
 
 from ..agent import run_agent
 from ..checkpoint import CheckpointManager
-from ..config import AnalysisUnit, AuditConfig
+from ..config import AnalysisUnit, AuditConfig, ValidationIssue
 from ..layout import checkpoint_key, stage3_paths
 from ..logger import get_logger
 from ..prompts import load_prompt
-from ..stage_runtime import finalize_checkpoint, repair_until_valid
+from ..stage_runtime import ProgressReporter, finalize_checkpoint, repair_until_valid
 from ..utils import (
     collect_parallel_results,
     format_validation_issues,
@@ -91,14 +91,22 @@ async def _run_unit(
                 log_file=log_file,
             )
 
-        issues = await repair_until_valid(
-            validator=lambda path=finding_file: validate_stage3_file(path),
-            repair=repair,
-            repair_prompt=lambda current, path=finding_file: (
+        def _validate(path: str = finding_file) -> list[ValidationIssue]:
+            return validate_stage3_file(path)
+
+        def _repair_prompt(
+            current: list[ValidationIssue], path: str = finding_file
+        ) -> str:
+            return (
                 f"The finding file at `{path}` failed validation. "
                 "Please fix all issues listed below:\n\n"
                 f"```\n{format_validation_issues(current)}\n```"
-            ),
+            )
+
+        issues = await repair_until_valid(
+            validator=_validate,
+            repair=repair,
+            repair_prompt=_repair_prompt,
             max_attempts=1,
             timeout_seconds=300,
         )
@@ -127,7 +135,7 @@ async def run_stage3(
     checkpoint: CheckpointManager,
     auditing_focus_path: str,
     vuln_criteria_path: str,
-    progress: object | None = None,
+    progress: ProgressReporter | None = None,
 ) -> list[str]:
     if not units:
         logger.warning("Stage 3: No analysis units to process.")

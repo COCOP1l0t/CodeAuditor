@@ -23,7 +23,7 @@ from ..semantic_dedupe import (
     filter_semantic_duplicates,
     write_dedupe_report,
 )
-from ..stage_runtime import finalize_checkpoint, repair_until_valid
+from ..stage_runtime import ProgressReporter, finalize_checkpoint, repair_until_valid
 from ..utils import (
     collect_parallel_results,
     format_validation_issues,
@@ -51,7 +51,7 @@ class _VulnerabilityDocument:
     data: dict
 
     @classmethod
-    def load(cls, path: str | Path) -> "_VulnerabilityDocument":
+    def load(cls, path: str | Path) -> _VulnerabilityDocument:
         return cls(path=Path(path), data=read_json_object(path))
 
     @property
@@ -195,10 +195,8 @@ def _dedupe_findings(
     seen_keys: set[str] = set()
 
     for document in existing_documents:
-        try:
+        with suppress(Exception):
             seen_keys.add(build_dedupe_key(document.data, repo_url=repo_url))
-        except Exception:
-            pass
 
     deduped: list[tuple[_VulnerabilityDocument, str, float]] = []
     for document, severity, cvss in findings:
@@ -417,7 +415,7 @@ async def run_stage4(
     config: AuditConfig,
     checkpoint: CheckpointManager,
     vuln_criteria_path: str,
-    progress: object | None = None,
+    progress: ProgressReporter | None = None,
 ) -> list[str]:
     if not finding_files:
         logger.info("Stage 4: No findings to evaluate.")

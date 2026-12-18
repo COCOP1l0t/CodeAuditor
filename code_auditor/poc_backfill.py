@@ -66,7 +66,7 @@ def _is_nonfatal_cleanup_error(exc: Exception) -> bool:
 
 
 def _retained_reproduced_report(
-    candidate: "BackfillCandidate", output_dir: str
+    candidate: BackfillCandidate, output_dir: str
 ) -> str | None:
     """Return the candidate's retained Stage 5 report when it reproduced."""
     report = resolve_stage5_report_path(
@@ -153,8 +153,11 @@ def _registered_poc_report(
     report_value = poc.get("poc_report_path")
     if not isinstance(report_value, str) or not report_value or "\x00" in report_value:
         return ""
+    raw_run_id = poc.get("run_id")
+    if raw_run_id is None:
+        return ""
     try:
-        run_id = int(poc.get("run_id"))
+        run_id = int(raw_run_id)
     except (TypeError, ValueError):
         return ""
     row = conn.execute(

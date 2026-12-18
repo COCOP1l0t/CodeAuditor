@@ -12,7 +12,7 @@ from typing import Any
 from ..agent import run_agent
 from ..checkpoint import CheckpointManager
 from ..config import AuditConfig, select_poc_model
-from ..disclosures import build_dedupe_key, display_list, single_line
+from ..disclosures import build_dedupe_key, single_line
 from ..layout import checkpoint_key, stage4_paths, stage6_paths
 from ..logger import get_logger
 from ..poc_artifacts import stage5_vuln_id
@@ -23,15 +23,17 @@ from ..reproduction_status import (
     is_reproduced_status,
     read_reproduction_status,
 )
-from ..retention import export_retained_artifacts, secure_generated_manifest_mode
 from ..retention import (
     RETAIN_MANIFEST_FILENAME,
     RetentionError,
+    export_retained_artifacts,
     load_retain_manifest,
+    secure_generated_manifest_mode,
     write_retain_manifest_v2,
 )
 from ..sandbox import DockerScratch, docker_scratch
-from ..stage_runtime import finalize_checkpoint
+from ..semantic_dedupe import candidate_metadata_entry
+from ..stage_runtime import ProgressReporter, finalize_checkpoint
 from ..submission_policy import (
     SubmissionPolicy,
     detect_submission_policy,
@@ -122,6 +124,9 @@ def _normalize_disclosure_package(disclosure_dir: str) -> None:
     except (OSError, ValueError, json.JSONDecodeError):
         return
 
+    entrypoint: object
+    platform: object
+    interpreter: object
     entrypoint_data = raw.get("entrypoint") if isinstance(raw, dict) else None
     if isinstance(entrypoint_data, str):
         entrypoint = entrypoint_data
@@ -136,7 +141,14 @@ def _normalize_disclosure_package(disclosure_dir: str) -> None:
         argv = tuple(raw_argv) if isinstance(raw_argv, list) else ()
     else:
         return
-    if not all(isinstance(value, str) and value for value in (entrypoint, platform, interpreter)):
+    if not (
+        isinstance(entrypoint, str)
+        and entrypoint
+        and isinstance(platform, str)
+        and platform
+        and isinstance(interpreter, str)
+        and interpreter
+    ):
         return
 
     raw_entries = raw.get("files") if isinstance(raw, dict) else None
@@ -389,23 +401,9 @@ async def _filter_semantic_duplicates(
     filtered: list[_DisclosureCandidate] = []
     for candidate in candidates:
         label = _candidate_label(candidate)
-        entry = {
-            "dedupe_key": candidate.dedupe_key,
-            "title": candidate.title,
-            "location": single_line(candidate.finding.get("location")),
-            "cwe": ", ".join(
-                display_list(
-                    candidate.finding.get("cwe_id") or candidate.finding.get("cwe")
-                )
-            ),
-            "vulnerability_class": ", ".join(
-                display_list(candidate.finding.get("vulnerability_class"))
-            ),
-            "trigger": single_line(candidate.finding.get("trigger")),
-            "summary": single_line(
-                candidate.finding.get("summary") or candidate.finding.get("description")
-            ),
-        }
+        entry = candidate_metadata_entry(
+            candidate.dedupe_key, candidate.title, candidate.finding
+        )
         if not inventory:
             filtered.append(candidate)
             inventory.append(entry)
@@ -421,21 +419,12 @@ async def _filter_semantic_duplicates(
             prompt = load_prompt(
                 "stage6_semantic_dedupe.md",
                 {
-                    "candidate_title": candidate.title,
-                    "candidate_location": single_line(candidate.finding.get("location")),
-                    "candidate_cwe": ", ".join(
-                        display_list(
-                            candidate.finding.get("cwe_id") or candidate.finding.get("cwe")
-                        )
-                    ),
-                    "candidate_vuln_class": ", ".join(
-                        display_list(candidate.finding.get("vulnerability_class"))
-                    ),
-                    "candidate_trigger": single_line(candidate.finding.get("trigger")),
-                    "candidate_summary": single_line(
-                        candidate.finding.get("summary")
-                        or candidate.finding.get("description")
-                    ),
+                    "candidate_title": entry["title"],
+                    "candidate_location": entry["location"],
+                    "candidate_cwe": entry["cwe"],
+                    "candidate_vuln_class": entry["vulnerability_class"],
+                    "candidate_trigger": entry["trigger"],
+                    "candidate_summary": entry["summary"],
                     "existing_entries": existing_text,
                 },
             )
@@ -633,6 +622,7 @@ async def _run_disclosure(
             "packaging the disclosure."
         )
         logger.warning("Stage 6: Stage 5 evidence reuse rejected for %s: %s", vuln_id, evidence_reason)
+    scratch_cm: contextlib.AbstractAsyncContextManager[DockerScratch | None]
     if config.sandbox_enabled:
         identity = capture_repo_identity(config.target)
         source_commit = config.poc_source_commit or identity.get("commit") or ""
@@ -777,7 +767,7 @@ async def run_stage6(
     stage5_reports: list[str],
     config: AuditConfig,
     checkpoint: CheckpointManager,
-    progress: object | None = None,
+    progress: ProgressReporter | None = None,
 ) -> list[str]:
     """Prepare disclosure artifacts for each reproduced vulnerability in parallel."""
     reproduced = _filter_reproduced(stage5_reports)

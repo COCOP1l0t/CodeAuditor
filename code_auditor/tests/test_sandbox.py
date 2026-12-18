@@ -435,3 +435,31 @@ async def test_docker_scratch_closes_when_prepare_fails(monkeypatch) -> None:
             pytest.fail("context body must not run")
 
     assert events == ["prepare", "close"]
+
+
+def test_remove_containers_by_filters_verifies_after_fourth_rm(monkeypatch) -> None:
+    from code_auditor import sandbox as sandbox_module
+    from code_auditor.utils import is_nonfatal_sandbox_cleanup_error
+
+    ps_responses = [["c1"], ["c1"], ["c1"], ["c1"], []]
+    calls: list[list[str]] = []
+
+    def fake_run_checked(cmd: list[str], timeout: int = 30) -> str:
+        del timeout
+        calls.append(cmd)
+        if cmd[1] == "ps":
+            return "\n".join(ps_responses.pop(0))
+        return ""
+
+    monkeypatch.setattr(sandbox_module, "_run_checked", fake_run_checked)
+    monkeypatch.setattr(sandbox_module.time, "sleep", lambda _secs: None)
+
+    sandbox_module._remove_containers_by_filters("docker", ["label=a=b"])
+    assert ps_responses == []
+
+    assert is_nonfatal_sandbox_cleanup_error(
+        "sandbox container cleanup could not be verified for abc: removal of container abc is already in progress"
+    )
+    assert is_nonfatal_sandbox_cleanup_error(
+        "cannot remove sandbox container abc: removal already in progress"
+    )

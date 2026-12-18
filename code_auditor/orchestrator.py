@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
 from .checkpoint import CheckpointManager, _decode_marker_name
 from .config import AuditConfig, resolve_agent_model
-from .layout import markers_dir
+from .layout import markers_dir, stage3_paths, stage4_paths, stage5_paths
 from .logger import get_logger
 from .observations import render_observations_mirror
 from .stage_state import StageStateStore
@@ -214,15 +215,22 @@ def _backfill_subagent_refs(root: TrajectoryRecorder, base: Path) -> int:
     """
     if not root.session_id or not base.is_dir():
         return 0
+    referenced = root.subagent_paths()
+    inspected = 0
     added = 0
     for path in sorted(base.rglob("*.json")):
-        if added >= _BACKFILL_MAX_FILES:
+        if inspected >= _BACKFILL_MAX_FILES:
             logger.warning(
-                "Trajectory reference backfill stopped after %d files.", added
+                "Trajectory reference backfill stopped after inspecting %d files.",
+                inspected,
             )
             break
         if path == base / ROOT_FILENAME or path.name.endswith(".invalid.json"):
             continue
+        relative = relative_trajectory_path(path, base)
+        if relative in referenced:
+            continue
+        inspected += 1
         if not path.is_file():
             continue
         try:
@@ -239,9 +247,6 @@ def _backfill_subagent_refs(root: TrajectoryRecorder, base: Path) -> int:
             continue
         if child.session_id != root.session_id:
             continue
-        relative = relative_trajectory_path(path, base)
-        if root.has_subagent(relative):
-            continue
         parent = path.parent.name if path.parent != base else "agent"
         try:
             root.add_subagent(
@@ -253,6 +258,7 @@ def _backfill_subagent_refs(root: TrajectoryRecorder, base: Path) -> int:
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("Could not reference child trajectory %s: %s", path, exc)
             continue
+        referenced.add(relative)
         added += 1
     return added
 
@@ -272,7 +278,7 @@ def _finish_run_trajectory(
     try:
         _backfill_subagent_refs(root, Path(root_dir))
         root.finish(usage_totals=atif_totals_from_usage_stats(config.usage_stats))
-        if previous_metrics:
+        if previous_metrics and not config.usage_stats_preseeded:
             root.final_metrics = merge_final_metrics(
                 previous_metrics, root.final_metrics
             )
@@ -428,6 +434,9 @@ async def _run_static_pipeline(context: RunContext) -> None:
     _render_run_observations(context.config, blackboard)
 
 
+_FINALIZED_VULN_JSON_RE = re.compile(r"^[CHML]-\d+\.json$")
+
+
 def _seed_fine_checkpoints(
     blackboard: RunBlackboard,
     config: AuditConfig,
@@ -441,10 +450,11 @@ def _seed_fine_checkpoints(
     prefixes = tuple(f"stage{stage}:" for stage in sorted(fine_stages))
     keys: list[str] = []
     seeded_artifacts: dict[str, list[str]] = {}
-    out_dir = Path(config.output_dir)
-    stage3_dir = out_dir / "stage3-findings"
-    stage4_pending_dir = out_dir / "stage4-vulnerabilities" / "pending"
-    stage5_dir = out_dir / "stage5-pocs"
+    stage3_dir = Path(stage3_paths(config.output_dir)["directory"])
+    s4_paths = stage4_paths(config.output_dir)
+    stage4_dir = Path(s4_paths["directory"])
+    stage4_pending_dir = Path(s4_paths["pending"])
+    stage5_dir = Path(stage5_paths(config.output_dir)["directory"])
 
     for entry in sorted(m_dir.iterdir()):
         if not entry.is_file():
@@ -458,20 +468,24 @@ def _seed_fine_checkpoints(
             matches = sorted(str(p) for p in stage3_dir.glob(f"{au_id}-F-*.json"))
             if matches:
                 seeded_artifacts[decoded] = matches
-        elif decoded.startswith("stage4:") and decoded != "stage4:dedupe":
+        elif decoded == "stage4:dedupe" and stage4_dir.is_dir():
+            finalized = sorted(
+                str(p)
+                for p in stage4_dir.iterdir()
+                if p.is_file() and _FINALIZED_VULN_JSON_RE.fullmatch(p.name)
+            )
+            if finalized:
+                seeded_artifacts[decoded] = finalized
+        elif decoded.startswith("stage4:"):
             fname = decoded.split(":", 1)[1]
             candidate = stage4_pending_dir / fname
             if candidate.is_file():
                 seeded_artifacts[decoded] = [str(candidate)]
         elif decoded.startswith("stage5:") and stage5_dir.is_dir():
             vuln_id = decoded.split(":", 1)[1]
-            matches = sorted(
-                str(p)
-                for p in stage5_dir.glob(f"*{vuln_id}*.json")
-                if not p.name.endswith("_fp.json")
-            )
-            if matches:
-                seeded_artifacts[decoded] = matches
+            report = stage5_dir / vuln_id / "report.md"
+            if report.is_file() and not vuln_id.endswith("_fp"):
+                seeded_artifacts[decoded] = [str(report)]
     if keys:
         blackboard.seed_completed_keys(keys, artifacts_by_key=seeded_artifacts)
     return keys
@@ -563,10 +577,23 @@ def _propose_disclosure_outbox_actions(
 
     gate = OutboxGate(store, int(run_id))
     proposed: list[OutboxAction] = []
+    used_action_ids: set[str] = set()
     for path_str in paths:
+        path_obj = Path(path_str)
+        if path_obj.name == "report.md" and path_obj.parent.name == "disclosure" and path_obj.parent.parent.name:
+            disclosure_key = path_obj.parent.parent.name
+        else:
+            disclosure_key = path_obj.stem
+        action_id = f"disclose:{disclosure_key}"
+        if action_id in used_action_ids:
+            suffix = 2
+            while f"{action_id}:{suffix}" in used_action_ids:
+                suffix += 1
+            action_id = f"{action_id}:{suffix}"
+        used_action_ids.add(action_id)
         try:
             action = gate.propose(
-                action_id=f"disclose:{Path(path_str).stem}",
+                action_id=action_id,
                 action_kind="disclosure_send",
                 target=path_str,
                 payload={"disclosure_path": path_str},

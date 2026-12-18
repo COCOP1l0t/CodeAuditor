@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,8 +78,11 @@ class _VulnerabilityDocument:
         self.path = Path(path)
 
     def write(self) -> None:
-        self.path.write_text(
-            json.dumps(self.data, indent=2) + "\n", encoding="utf-8"
+        from ..secure_fs import write_private_bytes_atomic
+
+        write_private_bytes_atomic(
+            self.path,
+            (json.dumps(self.data, indent=2) + "\n").encode("utf-8"),
         )
 
 
@@ -301,10 +303,9 @@ def _assign_ids_and_finalize(pending_paths: list[str], config: AuditConfig) -> l
 
     counters: dict[str, int] = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
 
-    for document in existing_documents:
-        existing_id = document.vuln_id
+    def _record_counter(existing_id: str | None, source_label: str | Path) -> None:
         if not existing_id or "-" not in existing_id:
-            continue
+            return
         prefix, number_text = existing_id.split("-", 1)
         for sev, sev_prefix in _SEVERITY_PREFIX.items():
             if sev_prefix == prefix:
@@ -314,9 +315,14 @@ def _assign_ids_and_finalize(pending_paths: list[str], config: AuditConfig) -> l
                     logger.warning(
                         "Stage 4: Ignoring malformed existing vulnerability ID %s in %s",
                         existing_id,
-                        document.path,
+                        source_label,
                     )
                 break
+
+    for final_file in existing_final_files:
+        _record_counter(Path(final_file).stem, final_file)
+    for document in existing_documents:
+        _record_counter(document.vuln_id, document.path)
 
     findings: list[tuple[_VulnerabilityDocument, str, float]] = []
     for pending_path in pending_paths:
@@ -348,11 +354,15 @@ def _assign_ids_and_finalize(pending_paths: list[str], config: AuditConfig) -> l
         counters[severity] = next_count
         real_id = f"{_SEVERITY_PREFIX[severity]}-{next_count:02d}"
         final_path = os.path.join(stage4_dir, f"{real_id}.json")
-        original_name = document.path.name
-        shutil.move(str(document.path), final_path)
+        original_path = document.path
+        original_name = original_path.name
         document.move_to(final_path)
         document.set_identity(real_id, severity)
         document.write()
+        try:
+            original_path.unlink()
+        except FileNotFoundError:
+            pass
         finalized.append(final_path)
         logger.info("Stage 4: Assigned %s to %s", real_id, original_name)
 

@@ -911,3 +911,65 @@ def test_web_api_planner_and_outbox_endpoints(tmp_path: Path) -> None:
         ).status_code
         == 422
     )
+
+
+def test_seed_fine_checkpoints_and_outbox_action_ids(tmp_path: Path) -> None:
+    from code_auditor.checkpoint import CheckpointManager
+    from code_auditor.config import AuditConfig
+    from code_auditor.orchestrator import (
+        _propose_disclosure_outbox_actions,
+        _seed_fine_checkpoints,
+    )
+    from code_auditor.planner.adapters import RunContext
+    from code_auditor.planner.blackboard import RunBlackboard
+    from code_auditor.stage_state import StageStateStore
+
+    out_dir = tmp_path / "out"
+    s4_pending = out_dir / "stage4-vulnerabilities" / "_pending"
+    s4_pending.mkdir(parents=True)
+    pending_file = s4_pending / "AU-01-F-01.json"
+    pending_file.write_text('{"id": "H-01"}', encoding="utf-8")
+    final_file = out_dir / "stage4-vulnerabilities" / "H-01.json"
+    final_file.write_text('{"id": "H-01"}', encoding="utf-8")
+
+    s5_ok = out_dir / "stage5-pocs" / "H-01"
+    s5_ok.mkdir(parents=True)
+    s5_report = s5_ok / "report.md"
+    s5_report.write_text("# PoC\n", encoding="utf-8")
+    s5_fp = out_dir / "stage5-pocs" / "H-02_fp"
+    s5_fp.mkdir(parents=True)
+    (s5_fp / "report.md").write_text("# FP\n", encoding="utf-8")
+
+    cp = CheckpointManager(str(out_dir), resume=True)
+    cp.mark_complete("stage4:AU-01-F-01.json")
+    cp.mark_complete("stage4:dedupe")
+    cp.mark_complete("stage5:H-01")
+    cp.mark_complete("stage5:H-02_fp")
+
+    store = AuditStore(tmp_path / "audit.db")
+    config = AuditConfig(
+        target=str(tmp_path),
+        output_dir=str(out_dir),
+        resume=True,
+        planner_store=store,
+    )
+    run_id = store.create_run(config)
+    config.audit_run_id = run_id
+    ctx = RunContext(config=config, checkpoint=cp, stage_state=StageStateStore(str(out_dir)))
+    bb = RunBlackboard(ctx)
+
+    _seed_fine_checkpoints(bb, config, frozenset({3, 4, 5}))
+    view = bb.view()
+    assert view.artifacts_by_key["stage4:AU-01-F-01.json"] == (str(pending_file),)
+    assert view.artifacts_by_key["stage4:dedupe"] == (str(final_file),)
+    assert view.artifacts_by_key["stage5:H-01"] == (str(s5_report),)
+    assert "stage5:H-02_fp" not in view.artifacts_by_key
+
+    # Multiple nested Stage 6 disclosure reports must produce distinct outbox action IDs.
+    ctx.stage6_disclosures = [
+        str(out_dir / "stage6-disclosures" / "H-01" / "disclosure" / "report.md"),
+        str(out_dir / "stage6-disclosures" / "H-02" / "disclosure" / "report.md"),
+    ]
+    proposed = _propose_disclosure_outbox_actions(ctx, bb)
+    assert [action.action_id for action in proposed] == ["disclose:H-01", "disclose:H-02"]
+    assert len(store.list_outbox_actions(run_id)) == 2

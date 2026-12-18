@@ -471,8 +471,10 @@ async def create_detached_worktree(repo: str, commit: str, destination: str) -> 
     except asyncio.CancelledError:
         proc.kill()
         await proc.wait()
+        shutil.rmtree(destination, ignore_errors=True)
         raise
     if proc.returncode != 0:
+        shutil.rmtree(destination, ignore_errors=True)
         tail = (output or b"").decode("utf-8", errors="replace")[-1000:]
         raise RuntimeError(
             f"Cannot create a worktree for commit {commit[:12]}: {tail}"
@@ -505,7 +507,7 @@ async def ensure_poc_worktree(target: str, output_dir: str) -> str | None:
     path, or None when the target is not a git repository (agents then work
     in the source tree directly).
     """
-    commit = capture_repo_identity(target).get("commit") or ""
+    commit = await _worktree_head_commit(target) or ""
     if not commit:
         return None
     destination = os.path.join(output_dir, ".poc-worktree")
@@ -547,15 +549,16 @@ async def cleanup_poc_worktree(target: str, output_dir: str, worktree: str | Non
     full worktree leaves dependency installs and build caches in the result
     directory, often many gigabytes per audit.
     """
-    if not worktree:
+    if not worktree or os.path.islink(worktree):
         return False
-    root = os.path.realpath(output_dir)
+    from .utils import path_is_within
+
     candidate = os.path.realpath(worktree)
     if os.path.basename(candidate) != ".poc-worktree":
         return False
-    if os.path.commonpath((root, candidate)) != root:
+    if not path_is_within(candidate, output_dir):
         return False
-    if os.path.islink(candidate) or not os.path.isdir(candidate):
+    if not os.path.isdir(candidate):
         return False
     try:
         proc = await asyncio.create_subprocess_exec(

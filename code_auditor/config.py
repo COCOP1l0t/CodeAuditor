@@ -178,6 +178,10 @@ class AuditConfig:
     audit_run_id: int | None = field(default=None, repr=False)
     # Runtime-only counter for the orchestrator's final Stage 6 progress row.
     stage6_candidate_total: int = field(default=0, repr=False)
+    # Set when the caller pre-populates ``usage_stats`` with prior persisted
+    # totals (e.g. Web resume), so run-level trajectory finalization does not
+    # add ``previous_metrics`` on top a second time.
+    usage_stats_preseeded: bool = field(default=False, repr=False)
 
 
 def local_claude_model(

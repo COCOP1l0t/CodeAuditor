@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,13 +27,17 @@ from ..reproduction_status import (
 from ..retention import (
     RETAIN_MANIFEST_FILENAME,
     RetentionError,
+    _safe_relative_path,
     export_retained_artifacts,
     load_retain_manifest,
     secure_generated_manifest_mode,
     write_retain_manifest_v2,
 )
 from ..sandbox import DockerScratch, docker_scratch
-from ..semantic_dedupe import candidate_metadata_entry
+from ..semantic_dedupe import (
+    DedupeCandidate,
+    filter_semantic_duplicates,
+)
 from ..stage_runtime import ProgressReporter, finalize_checkpoint
 from ..submission_policy import (
     SubmissionPolicy,
@@ -43,7 +48,7 @@ from ..submission_policy import (
 from ..utils import (
     callable_accepts_kwarg,
     collect_parallel_results,
-    extract_json_object,
+    path_is_within,
     run_parallel_limited,
 )
 from ..validation.stage5 import validate_stage5_trigger_graph
@@ -97,7 +102,7 @@ def _stage5_evidence_status(
     try:
         load_retain_manifest(
             poc_dir,
-            required_paths=("report.md", "reproduce.sh"),
+            required_paths=("report.md",),
             max_file_bytes=config.retain_max_file_bytes,
             max_total_bytes=config.retain_max_total_bytes,
         )
@@ -159,6 +164,28 @@ def _normalize_disclosure_package(disclosure_dir: str) -> None:
     ):
         return
 
+    def _safe_regular_member(raw_path: str) -> str | None:
+        try:
+            normalized = _safe_relative_path(raw_path)
+        except RetentionError:
+            return None
+        candidate = base / normalized
+        try:
+            info = candidate.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return None
+        if not path_is_within(candidate, base):
+            return None
+        return normalized
+
+    try:
+        normalized_entrypoint = _safe_relative_path(entrypoint)
+    except RetentionError:
+        return
+    entrypoint = normalized_entrypoint
+
     raw_entries = raw.get("files") if isinstance(raw, dict) else None
     if not isinstance(raw_entries, list):
         return
@@ -169,28 +196,32 @@ def _normalize_disclosure_package(disclosure_dir: str) -> None:
         path = entry.get("path")
         role = entry.get("role")
         if isinstance(path, str) and isinstance(role, str):
-            role_by_path[path] = role
+            try:
+                safe_path = _safe_relative_path(path)
+            except RetentionError:
+                continue
+            role_by_path[safe_path] = role
 
-    required = {"report.md", "reproduce.sh", "email.txt", "disclosure.zip"}
+    required = {"report.md", entrypoint, "email.txt", "disclosure.zip"}
     for name in required:
         if role_by_path.get(name):
             continue
         role_by_path[name] = (
             "entrypoint"
-            if name == "reproduce.sh"
+            if name == entrypoint
             else "report"
             if name == "report.md"
             else "disclosure"
         )
 
     zip_roles = {"entrypoint", "script", "support", "report", "evidence", "input"}
-    zip_paths = [
-        path
-        for path, role in sorted(role_by_path.items())
-        if path not in {"email.txt", "disclosure.zip"}
-        and role in zip_roles
-        and (base / path).is_file()
-    ]
+    zip_paths: list[str] = []
+    for path, role in sorted(role_by_path.items()):
+        if path in {"email.txt", "disclosure.zip"} or role not in zip_roles:
+            continue
+        safe_member = _safe_regular_member(path)
+        if safe_member is not None:
+            zip_paths.append(safe_member)
     temporary = base / ".disclosure.zip.tmp"
     try:
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -202,11 +233,13 @@ def _normalize_disclosure_package(disclosure_dir: str) -> None:
             temporary.unlink()
         raise
 
-    retained_paths = [
-        path
-        for path in role_by_path
-        if path != RETAIN_MANIFEST_FILENAME and (base / path).is_file()
-    ]
+    retained_paths: list[str] = []
+    for path in role_by_path:
+        if path == RETAIN_MANIFEST_FILENAME:
+            continue
+        safe_member = _safe_regular_member(path)
+        if safe_member is not None:
+            retained_paths.append(safe_member)
     write_retain_manifest_v2(
         base,
         entrypoint=entrypoint,
@@ -404,110 +437,32 @@ async def _filter_semantic_duplicates(
     config: AuditConfig,
 ) -> list[_DisclosureCandidate]:
     """Compare candidates against database-backed Disclosure metadata."""
-    logger.info(
-        "Stage 6: Running semantic deduplication against %d existing entries.",
-        len(existing_entries),
-    )
-
-    inventory = list(existing_entries)
-    existing_keys = {
-        str(entry.get("dedupe_key") or "")
-        for entry in existing_entries
-        if entry.get("dedupe_key")
-    }
-
-    filtered: list[_DisclosureCandidate] = []
-    for candidate in candidates:
-        label = _candidate_label(candidate)
-        entry = candidate_metadata_entry(
-            candidate.dedupe_key, candidate.title, candidate.finding
+    dedupe_candidates = [
+        DedupeCandidate(
+            candidate_id=candidate.vuln_id or "unknown",
+            title=candidate.title,
+            finding=candidate.finding,
+            dedupe_key=candidate.dedupe_key,
+            payload=candidate,
         )
-        if not inventory:
-            filtered.append(candidate)
-            inventory.append(entry)
-            existing_keys.add(candidate.dedupe_key)
-            continue
-        phase = "prompt preparation"
-        try:
-            existing_text = "\n\n".join(
-                f"Entry {i + 1}\n"
-                + "\n".join(f"- {key}: {known.get(key, '')}" for key in entry)
-                for i, known in enumerate(inventory)
-            )
-            prompt = load_prompt(
-                "stage6_semantic_dedupe.md",
-                {
-                    "candidate_title": entry["title"],
-                    "candidate_location": entry["location"],
-                    "candidate_cwe": entry["cwe"],
-                    "candidate_vuln_class": entry["vulnerability_class"],
-                    "candidate_trigger": entry["trigger"],
-                    "candidate_summary": entry["summary"],
-                    "existing_entries": existing_text,
-                },
-            )
-
-            log_file = os.path.join(
-                stage6_paths(config.output_dir)["directory"],
-                ".dedupe-logs",
-                f"{candidate.vuln_id or 'unknown'}.log",
-            )
-            phase = "agent call"
-            result = await run_agent(
-                prompt,
-                config,
-                cwd=config.target,
-                max_turns=_MAX_DEDUPE_TURNS,
-                effort=_DEFAULT_DEDUPE_EFFORT,
-                log_file=log_file,
-            )
-            phase = "response validation"
-            json_text = extract_json_object(result)
-            if json_text is None:
-                raise json.JSONDecodeError(
-                    "No JSON object found in response", result, 0
-                )
-            parsed = json.loads(json_text)
-            decision = str(parsed.get("decision", "")).lower()
-            matched_key = str(parsed.get("matched_dedupe_key", ""))
-            reason = str(parsed.get("reason", ""))
-
-            if decision == "duplicate":
-                if matched_key not in existing_keys:
-                    raise ValueError(
-                        "duplicate decision referenced a dedupe key that was not "
-                        "present in the supplied Disclosure inventory"
-                    )
-                logger.info(
-                    "Stage 6: Semantic dedupe filtered %s as duplicate of %s. Reason: %s",
-                    label,
-                    matched_key,
-                    reason,
-                )
-                continue
-            if decision != "new":
-                raise ValueError(f"unsupported semantic dedupe decision: {decision!r}")
-            if matched_key:
-                raise ValueError("new decision must use an empty matched_dedupe_key")
-        except Exception as exc:
-            logger.warning(
-                "Stage 6: Semantic dedupe %s failed for %s: %s. Keeping candidate.",
-                phase,
-                label,
-                exc,
-            )
-
-        filtered.append(candidate)
-        # Later candidates must also see this batch's retained metadata.
-        inventory.append(entry)
-        existing_keys.add(candidate.dedupe_key)
-
-    logger.info(
-        "Stage 6: Semantic dedupe kept %d/%d candidates.",
-        len(filtered),
-        len(candidates),
+        for candidate in candidates
+    ]
+    log_dir = os.path.join(
+        stage6_paths(config.output_dir)["directory"],
+        ".dedupe-logs",
     )
-    return filtered
+    retained, _decisions = await filter_semantic_duplicates(
+        dedupe_candidates,
+        existing_entries,
+        config,
+        log_dir=log_dir,
+        label="Stage 6",
+        run_agent_fn=run_agent,
+        load_prompt_fn=load_prompt,
+        max_turns=_MAX_DEDUPE_TURNS,
+        effort=_DEFAULT_DEDUPE_EFFORT,
+    )
+    return [item.payload for item in retained]
 
 
 async def _select_disclosure_candidates(
@@ -645,8 +600,11 @@ async def _run_disclosure(
         logger.warning("Stage 6: Stage 5 evidence reuse rejected for %s: %s", vuln_id, evidence_reason)
     scratch_cm: contextlib.AbstractAsyncContextManager[DockerScratch | None]
     if config.sandbox_enabled:
-        identity = capture_repo_identity(config.target)
-        source_commit = config.poc_source_commit or identity.get("commit") or ""
+        source_commit = (
+            config.poc_source_commit
+            or capture_repo_identity(config.target).get("commit")
+            or ""
+        )
         scratch_cm = docker_scratch(
             config,
             f"stage6-{vuln_id}",
@@ -776,9 +734,9 @@ async def _run_disclosure(
                     f"Stage 6: Invalid retained artifacts for {vuln_id}: "
                     + "; ".join(issue.description for issue in issues)
                 )
-    finalize_checkpoint(checkpoint, key, valid=True)
     os.makedirs(persistent_stage6_vuln_dir, exist_ok=True)
     write_submission_policy(submission_policy_path, submission_policy)
+    finalize_checkpoint(checkpoint, key, valid=True)
     has_report = os.path.exists(disclosure_report)
     logger.info("Stage 6: %s complete (report=%s)", vuln_id, has_report)
     return disclosure_report if has_report else None

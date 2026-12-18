@@ -105,13 +105,20 @@ class _AgentCompletionDecision:
 
 def _read_agent_log(log_file: str, max_chars: int | None = None) -> str:
     try:
+        if max_chars is not None:
+            if max_chars <= 0:
+                return ""
+            with open(log_file, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                read_bytes = min(size, max_chars * 4)
+                f.seek(size - read_bytes)
+                content = f.read(read_bytes).decode("utf-8", errors="replace")
+            return content[-max_chars:] if len(content) > max_chars else content
         with open(log_file, encoding="utf-8", errors="replace") as f:
-            content = f.read()
+            return f.read()
     except OSError:
         return ""
-    if max_chars is not None and len(content) > max_chars:
-        return content[-max_chars:]
-    return content
 
 
 def _parse_agent_completion_decision(response: str) -> _AgentCompletionDecision:
@@ -236,7 +243,8 @@ async def _await_agent_with_semantic_timeout(
             except asyncio.CancelledError:
                 # Re-raise external cancellation of the caller rather than
                 # misreporting it as a semantic status-check completion.
-                if not agent_task.cancelled():
+                current = asyncio.current_task()
+                if (current is not None and current.cancelling() > 0) or not agent_task.cancelled():
                     raise
             except TimeoutError:
                 logger.warning("Agent task did not exit after semantic status-check kill: %s", log_file)
@@ -245,8 +253,8 @@ async def _await_agent_with_semantic_timeout(
     finally:
         if not agent_task.done():
             agent_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await agent_task
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(agent_task, timeout=30)
 
 
 def _patch_claude_sdk(sdk_client, mp, process_error, transport):  # type: ignore[no-untyped-def]
@@ -541,13 +549,18 @@ def _open_agent_log(log_file: str | None) -> TextIO | None:
         os.close(fd)
         raise RuntimeError(f"agent log is unsafe: {exc}") from exc
     log_fh = os.fdopen(fd, "a", encoding="utf-8")
-    if log_fh.tell() > 0:
-        log_fh.write("\n--- new agent invocation ---\n\n")
-        log_fh.flush()
-    elif os.name == "nt":
-        os.utime(log_file, None)
-    else:
-        os.utime(log_fh.fileno(), None)
+    try:
+        if log_fh.tell() > 0:
+            log_fh.write("\n--- new agent invocation ---\n\n")
+            log_fh.flush()
+        elif os.name == "nt":
+            os.utime(log_file, None)
+        else:
+            os.utime(log_fh.fileno(), None)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            log_fh.close()
+        raise
     return log_fh
 
 
@@ -1081,6 +1094,8 @@ async def _run_codex_agent(
     run_control = run_control or _AgentRunControl()
     with _managed_agent_log(log_file) as log_fh:
         async def run_codex_turn() -> str:
+            if recorder is not None:
+                recorder.reset_codex_turn()
             app_server_values: dict[str, Any] = {
                 "codex_bin": codex_bin,
                 "cwd": cwd,
@@ -1342,7 +1357,7 @@ async def run_agent(
             cwd,
             allowed_tools=allowed_tools,
             max_turns=max_turns,
-            model=model,
+            model=selected_model,
             effort=effort,
             log_file=log_file,
             run_control=run_control,

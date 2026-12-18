@@ -417,7 +417,7 @@ class TrajectoryRecorder:
         self.start_time = time.time()
         self._pending: dict[str, _Pending] = {}
         self._last_agent_step: int | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._codex_text: list[str] = []
         self._codex_reasoning: dict[str, str] = {}
         self._codex_calls: dict[str, dict[str, Any]] = {}
@@ -748,6 +748,21 @@ class TrajectoryRecorder:
                         return step
         return None
 
+    def subagent_paths(self) -> set[str]:
+        """Return the set of child trajectory paths already referenced."""
+        paths: set[str] = set()
+        with self._lock:
+            for step in self.steps:
+                for result in (step.get("observation") or {}).get("results", []):
+                    if not isinstance(result, dict):
+                        continue
+                    for ref in result.get("subagent_trajectory_ref") or []:
+                        if isinstance(ref, dict):
+                            tpath = ref.get("trajectory_path")
+                            if isinstance(tpath, str) and tpath:
+                                paths.add(tpath)
+        return paths
+
     def has_subagent(self, trajectory_path: str) -> bool:
         """Return whether this document already references ``trajectory_path``."""
         with self._lock:
@@ -774,30 +789,30 @@ class TrajectoryRecorder:
                 extra = existing_step.setdefault("extra", {})
                 extra["delegations"] = int(extra.get("delegations", 1)) + 1
                 return int(existing_step.get("step_id") or 0)
-        call_id = f"delegate-{uuid4().hex[:12]}"
-        ref: dict[str, Any] = {"trajectory_path": trajectory_path}
-        if trajectory_id:
-            ref["trajectory_id"] = trajectory_id
-        if self.session_id:
-            ref["session_id"] = self.session_id
-        return self.deterministic(
-            message="",
-            tool_calls=[
-                {
-                    "tool_call_id": call_id,
-                    "function_name": "delegate_subagent",
-                    "arguments": {"label": label},
-                }
-            ],
-            results=[
-                {
-                    "source_call_id": call_id,
-                    "content": summary or "",
-                    "subagent_trajectory_ref": [ref],
-                }
-            ],
-            extra={"label": label},
-        )
+            call_id = f"delegate-{uuid4().hex[:12]}"
+            ref: dict[str, Any] = {"trajectory_path": trajectory_path}
+            if trajectory_id:
+                ref["trajectory_id"] = trajectory_id
+            if self.session_id:
+                ref["session_id"] = self.session_id
+            return self.deterministic(
+                message="",
+                tool_calls=[
+                    {
+                        "tool_call_id": call_id,
+                        "function_name": "delegate_subagent",
+                        "arguments": {"label": label},
+                    }
+                ],
+                results=[
+                    {
+                        "source_call_id": call_id,
+                        "content": summary or "",
+                        "subagent_trajectory_ref": [ref],
+                    }
+                ],
+                extra={"label": label},
+            )
 
     # -- metrics ----------------------------------------------------------- #
 
@@ -817,33 +832,34 @@ class TrajectoryRecorder:
             metrics["extra"] = {**(merged if isinstance(merged, dict) else {}), **dict(extra)}
         if not metrics:
             return
-        target = step_id or self._last_agent_step
-        step = self._step_by_id(target) if target else None
-        if step is None or step.get("llm_call_count") == 0:
-            step = self._step_by_id(self._last_agent_step) if self._last_agent_step else None
-        if step is None or step.get("llm_call_count") == 0:
-            # ATIF forbids ``metrics`` on a deterministic (``llm_call_count:
-            # 0``) step. A run-level document has only such steps, so a usage
-            # event that arrives there is dropped rather than made invalid.
-            return
-        existing = step.get("metrics")
-        if isinstance(existing, dict):
-            for key, value in metrics.items():
-                if key == "extra" and isinstance(value, dict):
-                    merged_extra = existing.get("extra")
-                    existing["extra"] = {
-                        **(merged_extra if isinstance(merged_extra, dict) else {}),
-                        **value,
-                    }
-                elif _is_number(value) and _is_number(existing.get(key)):
-                    # Codex reports cumulative turn totals and Anthropic sends
-                    # one ResultMessage per query: the newest figure replaces
-                    # the previous one instead of double counting it.
-                    existing[key] = value
-                elif key not in existing:
-                    existing[key] = value
-        else:
-            step["metrics"] = metrics
+        with self._lock:
+            target = step_id or self._last_agent_step
+            step = self._step_by_id(target) if target else None
+            if step is None or step.get("llm_call_count") == 0:
+                step = self._step_by_id(self._last_agent_step) if self._last_agent_step else None
+            if step is None or step.get("llm_call_count") == 0:
+                # ATIF forbids ``metrics`` on a deterministic (``llm_call_count:
+                # 0``) step. A run-level document has only such steps, so a usage
+                # event that arrives there is dropped rather than made invalid.
+                return
+            existing = step.get("metrics")
+            if isinstance(existing, dict):
+                for key, value in metrics.items():
+                    if key == "extra" and isinstance(value, dict):
+                        merged_extra = existing.get("extra")
+                        existing["extra"] = {
+                            **(merged_extra if isinstance(merged_extra, dict) else {}),
+                            **value,
+                        }
+                    elif _is_number(value) and _is_number(existing.get(key)):
+                        # Codex reports cumulative turn totals and Anthropic sends
+                        # one ResultMessage per query: the newest figure replaces
+                        # the previous one instead of double counting it.
+                        existing[key] = value
+                    elif key not in existing:
+                        existing[key] = value
+            else:
+                step["metrics"] = metrics
 
     def record_usage(self, usage: Mapping[str, Any] | None, cost_usd: float | None = None) -> None:
         self.record_step_metrics(self._last_agent_step, usage, cost_usd)
@@ -1053,6 +1069,16 @@ class TrajectoryRecorder:
         self._last_codex_message_step = step_id
         self._flush_codex_usage_delta()
 
+    def reset_codex_turn(self) -> None:
+        """Clear partial in-flight Codex turn buffers before starting a new turn/retry."""
+        with self._lock:
+            self._codex_text.clear()
+            self._codex_reasoning.clear()
+            self._codex_calls.clear()
+            self._codex_usage_total.clear()
+            self._pending_codex_usage.clear()
+            self._last_codex_message_step = None
+
     def _record_codex_usage_delta(self, usage: Mapping[str, Any]) -> None:
         """Record Codex's cumulative usage as a per-turn delta.
 
@@ -1067,7 +1093,49 @@ class TrajectoryRecorder:
             self._pending_codex_usage[key] = (
                 self._pending_codex_usage.get(key, 0.0) + value
             )
-        self._flush_codex_usage_delta()
+        # Only flush onto the most recent completed message step when no new
+        # turn activity has begun (trailing tokenUsage/updated right after
+        # turn/completed). Once the next turn starts emitting text/reasoning/
+        # tool calls, keep the delta buffered until that turn completes so we
+        # never clobber the previous turn's metrics.
+        if (
+            self._last_codex_message_step is not None
+            and not self._codex_text
+            and not self._codex_reasoning
+            and not self._codex_calls
+        ):
+            self._accumulate_codex_usage_delta()
+
+    def _accumulate_codex_usage_delta(self) -> None:
+        if not self._pending_codex_usage or self._last_codex_message_step is None:
+            return
+        pending = dict(self._pending_codex_usage)
+        self._pending_codex_usage.clear()
+        with self._lock:
+            step = self._step_by_id(self._last_codex_message_step)
+            if step is None or step.get("llm_call_count") == 0:
+                return
+            metrics = _metrics_from_usage(pending)
+            if not metrics:
+                return
+            existing = step.get("metrics")
+            if isinstance(existing, dict):
+                for key, value in metrics.items():
+                    if key == "extra" and isinstance(value, dict):
+                        merged_extra = dict(existing.get("extra") or {})
+                        for ek, ev in value.items():
+                            prev_ev = merged_extra.get(ek)
+                            if _is_number(ev) and _is_number(prev_ev):
+                                merged_extra[ek] = prev_ev + ev
+                            else:
+                                merged_extra[ek] = ev
+                        existing["extra"] = merged_extra
+                    elif _is_number(value) and _is_number(existing.get(key)):
+                        existing[key] = existing[key] + value
+                    elif key not in existing:
+                        existing[key] = value
+            else:
+                step["metrics"] = metrics
 
     def _flush_codex_usage_delta(self) -> None:
         if not self._pending_codex_usage or self._last_codex_message_step is None:
@@ -1126,38 +1194,40 @@ class TrajectoryRecorder:
                 self._notes.append(str(note))
 
     def extend_extra(self, values: Mapping[str, Any]) -> None:
-        self.extra.update({str(key): _jsonable(value) for key, value in values.items()})
+        with self._lock:
+            self.extra.update({str(key): _jsonable(value) for key, value in values.items()})
 
     def to_dict(self) -> dict[str, Any]:
-        steps: list[dict[str, Any]] = []
-        for index, raw in enumerate(self.steps, start=1):
-            # ``step_id`` first: these documents are also read by humans.
-            step: dict[str, Any] = {"step_id": index}
-            for key, value in raw.items():
-                if key == "step_id" or value is None:
-                    continue
-                step[key] = value
-            if not isinstance(step.get("message", ""), (str, list)):
-                step["message"] = str(step.get("message", ""))
-            steps.append(step)
-        document: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "agent": {
-                "name": self.agent_name,
-                "version": self.agent_version,
-                **({"model_name": self.model_name} if self.model_name else {}),
-            },
-            "steps": steps,
-            "final_metrics": self.final_metrics or {"total_steps": len(steps)},
-        }
-        if self.session_id:
-            document["session_id"] = self.session_id
-        document["trajectory_id"] = self.trajectory_id
-        if self.extra:
-            document["extra"] = dict(self.extra)
-        if self._notes:
-            document["notes"] = "; ".join(dict.fromkeys(self._notes))
-        return document
+        with self._lock:
+            steps: list[dict[str, Any]] = []
+            for index, raw in enumerate(self.steps, start=1):
+                # ``step_id`` first: these documents are also read by humans.
+                step: dict[str, Any] = {"step_id": index}
+                for key, value in raw.items():
+                    if key == "step_id" or value is None:
+                        continue
+                    step[key] = value
+                if not isinstance(step.get("message", ""), (str, list)):
+                    step["message"] = str(step.get("message", ""))
+                steps.append(step)
+            document: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "agent": {
+                    "name": self.agent_name,
+                    "version": self.agent_version,
+                    **({"model_name": self.model_name} if self.model_name else {}),
+                },
+                "steps": steps,
+                "final_metrics": self.final_metrics or {"total_steps": len(steps)},
+            }
+            if self.session_id:
+                document["session_id"] = self.session_id
+            document["trajectory_id"] = self.trajectory_id
+            if self.extra:
+                document["extra"] = dict(self.extra)
+            if self._notes:
+                document["notes"] = "; ".join(dict.fromkeys(self._notes))
+            return document
 
     def write(self, path: Path) -> Path:
         document = self.to_dict()
@@ -1214,7 +1284,11 @@ def _metrics_from_usage(usage: Mapping[str, Any] | None) -> dict[str, Any]:
     explicit_prompt = _first_number(usage, "prompt_tokens", "total_prompt_tokens")
     input_tokens = _first_number(usage, "input_tokens", "inputTokens")
     cache_read = _first_number(
-        usage, "cache_read_input_tokens", "cachedInputTokens", "cached_tokens"
+        usage,
+        "cache_read_input_tokens",
+        "cacheReadInputTokens",
+        "cachedInputTokens",
+        "cached_tokens",
     )
     cache_write = _first_number(
         usage,
@@ -1368,6 +1442,7 @@ _USAGE_NUMBER_ALIASES: dict[str, tuple[str, ...]] = {
     "total_tokens": ("total_tokens", "totalTokens"),
     "cache_read_input_tokens": (
         "cache_read_input_tokens",
+        "cacheReadInputTokens",
         "cached_input_tokens",
         "cachedInputTokens",
     ),

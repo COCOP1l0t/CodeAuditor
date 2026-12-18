@@ -203,11 +203,15 @@ def _restore_prior_run_accounting(
     except ValueError:
         prior_usage = {}
     if isinstance(prior_usage, dict):
+        loaded_prior_usage = False
         for key, value in prior_usage.items():
             try:
                 config.usage_stats[str(key)] = float(value)
+                loaded_prior_usage = True
             except (TypeError, ValueError):
                 continue
+        if loaded_prior_usage:
+            config.usage_stats_preseeded = True
 
 
 class JobConflictError(Exception):

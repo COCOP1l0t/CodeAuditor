@@ -110,7 +110,7 @@ class _AgentRunControl:
             finally:
                 self.process_job.close()
             return
-        pids = _marked_agent_process_ids(self.process_marker)
+        pids = await asyncio.to_thread(_marked_agent_process_ids, self.process_marker)
         if not pids:
             return
 
@@ -182,7 +182,7 @@ async def _wait_for_marked_agent_processes(
 ) -> list[int]:
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     while True:
-        survivors = _marked_agent_process_ids(process_marker)
+        survivors = await asyncio.to_thread(_marked_agent_process_ids, process_marker)
         if not survivors or asyncio.get_running_loop().time() >= deadline:
             return survivors
         await asyncio.sleep(0.05)

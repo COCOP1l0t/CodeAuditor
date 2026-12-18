@@ -993,3 +993,48 @@ def test_run_disclosure_reuses_stage5_evidence_and_marks_policy_block(
     )
     assert policy["submission_ready"] is False
     assert validate_stage6_disclosure(str(disclosure)) == []
+
+
+def test_normalize_disclosure_package_rejects_traversal_and_symlinks(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP SECRET", encoding="utf-8")
+    disclosure = tmp_path / "disclosure"
+    disclosure.mkdir()
+    (disclosure / "report.md").write_text("# Report\n", encoding="utf-8")
+    (disclosure / "email.txt").write_text("Subject: Test\n\nBody\n", encoding="utf-8")
+    repro = disclosure / "reproduce.sh"
+    repro.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(repro, 0o700)
+    symlink_file = disclosure / "leak.txt"
+    symlink_file.symlink_to(secret)
+    (disclosure / "retain-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "entrypoint": {
+                    "path": "reproduce.sh",
+                    "platform": "linux",
+                    "interpreter": "sh",
+                    "argv": [],
+                },
+                "files": [
+                    {"path": "report.md", "role": "report"},
+                    {"path": "email.txt", "role": "disclosure"},
+                    {"path": "reproduce.sh", "role": "entrypoint"},
+                    {"path": "../secret.txt", "role": "evidence"},
+                    {"path": str(secret), "role": "evidence"},
+                    {"path": "leak.txt", "role": "evidence"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    stage6._normalize_disclosure_package(str(disclosure))
+
+    with zipfile.ZipFile(disclosure / "disclosure.zip") as archive:
+        names = set(archive.namelist())
+    assert names == {"report.md", "reproduce.sh"}
+    manifest = json.loads((disclosure / "retain-manifest.json").read_text(encoding="utf-8"))
+    manifest_paths = {item["path"] for item in manifest["files"]}
+    assert manifest_paths == {"report.md", "email.txt", "reproduce.sh", "disclosure.zip"}

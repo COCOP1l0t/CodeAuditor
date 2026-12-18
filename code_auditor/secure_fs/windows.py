@@ -11,8 +11,6 @@ import win32con
 import win32file
 import win32security
 
-_READ_CONTROL = 0x00020000
-_WRITE_DAC = 0x00040000
 _FILE_READ_ATTRIBUTES = 0x0080
 _SECURITY_INFORMATION = (
     win32security.OWNER_SECURITY_INFORMATION
@@ -36,18 +34,16 @@ def _open_no_follow(path: Path, access: int = _FILE_READ_ATTRIBUTES):
 def _file_information(path: Path):
     handle = _open_no_follow(path)
     try:
-        attributes = win32file.GetFileAttributes(str(path))
-        if attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"path must not be a reparse point: {path}")
         info = win32file.GetFileInformationByHandle(handle)
-        final_path = win32file.GetFinalPathNameByHandle(handle, 0)
-        return info, final_path
+        if info[0] & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"path must not be a reparse point: {path}")
+        return info
     finally:
         handle.Close()
 
 
 def inspect_regular_file(path: Path, *, single_link: bool = True) -> os.stat_result:
-    info, _final_path = _file_information(path)
+    info = _file_information(path)
     stat_result = path.lstat()
     if not stat.S_ISREG(stat_result.st_mode):
         raise ValueError(f"path is not a regular disk file: {path}")
@@ -61,7 +57,10 @@ def _private_dacl():
     token = win32security.OpenProcessToken(
         win32api.GetCurrentProcess(), win32security.TOKEN_QUERY
     )
-    user_sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+    try:
+        user_sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+    finally:
+        win32api.CloseHandle(token)
     system_sid = win32security.CreateWellKnownSid(
         win32security.WinLocalSystemSid, None
     )

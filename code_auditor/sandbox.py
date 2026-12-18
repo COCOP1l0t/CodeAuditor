@@ -184,12 +184,19 @@ def _atomic_write_text(path: Path, text: str, mode: int) -> None:
     )
     try:
         os.fchmod(fd, mode)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+    try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-    except Exception:
+    except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
@@ -258,7 +265,10 @@ class DockerScratch:
     """One disposable source/build/output tree backed by a Docker write boundary."""
 
     def __init__(self, config: AuditConfig, task_name: str) -> None:
-        require_stage56_execution("docker-networked", config.sandbox_runtime)
+        require_stage56_execution(
+            "docker-networked" if config.sandbox_network_enabled else "docker-isolated",
+            config.sandbox_runtime,
+        )
         self.image = config.sandbox_image
         self.docker_bin = config.sandbox_docker_bin
         self.root_parent = _require_tmp_root(config.sandbox_root)
@@ -338,7 +348,7 @@ class DockerScratch:
             await self._prepare_source(target, commit)
             self._prepare_minimal_home()
             self._write_spec_and_wrappers()
-        except Exception:
+        except BaseException:
             await self.close()
             raise
         return self
@@ -652,12 +662,15 @@ class DockerScratch:
     async def close(self) -> None:
         if self.root is None:
             return
-        try:
-            await asyncio.to_thread(self._remove_containers)
-        except Exception:
-            self._finalize_records(None, "task_cleanup_failed", "failed")
-            raise
-        self._finalize_records(None, "task_closed", "verified")
+        cleanup_error: Exception | None = None
+        if self.spec_path is not None:
+            try:
+                await asyncio.to_thread(self._remove_containers)
+            except Exception as exc:
+                self._finalize_records(None, "task_cleanup_failed", "failed")
+                cleanup_error = exc
+            else:
+                self._finalize_records(None, "task_closed", "verified")
         root = self.root
         control_dir = self.control_dir
         resolved = root.resolve()
@@ -685,49 +698,20 @@ class DockerScratch:
             shutil.rmtree(resolved_control, ignore_errors=False)
         self.root = None
         self.control_dir = None
+        if cleanup_error is not None:
+            raise cleanup_error
 
     def _remove_containers(self, agent_run_id: str | None = None) -> None:
-        # Docker removes ``--rm`` containers asynchronously. A second cleanup
-        # racing that removal can report "already in progress" even though the
-        # container is about to disappear. Re-scan and retry a few times so a
-        # harmless teardown race cannot turn an otherwise successful PoC into
-        # a maintenance ``done ⚠`` result.
-        last_error: DockerSandboxError | None = None
-        for attempt in range(4):
-            try:
-                ids = _run_checked(
-                    [
-                        self.docker_bin,
-                        "ps",
-                        "-aq",
-                        "--filter",
-                        f"label=code_auditor.scratch_id={self.scratch_id}",
-                        *(["--filter", f"label=code_auditor.agent_run_id={agent_run_id}"]
-                          if agent_run_id is not None else []),
-                    ],
-                    timeout=15,
-                ).split()
-            except DockerSandboxError as exc:
-                raise DockerSandboxError(
-                    f"cannot verify sandbox container cleanup: {exc}"
-                ) from exc
-            if not ids:
-                return
-            try:
-                _run_checked([self.docker_bin, "rm", "-f", *ids], timeout=30)
-                # A successful rm must be followed by an empty scan.
-                last_error = DockerSandboxError("containers remain after removal")
-            except DockerSandboxError as exc:
-                last_error = exc
-                message = str(exc).casefold()
-                if "already in progress" not in message and "no such container" not in message:
-                    break
-            if attempt < 3:
-                time.sleep(0.2 * (attempt + 1))
-        assert last_error is not None
-        raise DockerSandboxError(
-            f"sandbox container cleanup could not be verified for {', '.join(ids)}: {last_error}"
-        ) from last_error
+        filters = [f"label=code_auditor.scratch_id={self.scratch_id}"]
+        if agent_run_id is not None:
+            filters.append(f"label=code_auditor.agent_run_id={agent_run_id}")
+        _remove_containers_by_filters(
+            self.docker_bin,
+            filters,
+            ps_error_prefix="cannot verify sandbox container cleanup",
+            verify_error_prefix="sandbox container cleanup could not be verified",
+            include_ids_in_error=True,
+        )
 
 
 @contextlib.asynccontextmanager
@@ -842,11 +826,17 @@ def _make_tree_removable(root: Path) -> None:
                 os.chmod(path, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
 
 
-def docker_cli_command(tool: str, argv: list[str], environ: dict[str, str]) -> list[str]:
+def docker_cli_command(
+    tool: str,
+    argv: list[str],
+    environ: dict[str, str],
+    *,
+    spec: dict[str, Any] | None = None,
+) -> list[str]:
     """Build the Docker CLI command used by an SDK wrapper."""
     spec_path = environ.get(DOCKER_SPEC_ENV, "")
     cwd = Path(environ.get(DOCKER_CWD_ENV, "")).resolve()
-    spec = _load_docker_spec(spec_path)
+    spec = spec if spec is not None else _load_docker_spec(spec_path)
     scratch = Path(str(spec["scratch_root"])).resolve()
     if Path(os.path.commonpath((str(cwd), str(scratch)))) != scratch:
         raise DockerSandboxError(f"Docker wrapper cwd escapes scratch root: {cwd}")
@@ -1059,7 +1049,7 @@ def _supervise_container(command: list[str], spec: dict[str, Any], tool: str) ->
         exit_code = record["exit_code"]
     except SystemExit as exc:
         record["state"] = "interrupted"
-        exit_code = int(exc.code or 125)
+        exit_code = int(exc.code) if isinstance(exc.code, int) else 125
     except (DockerSandboxError, OSError, KeyError, TypeError, ValueError) as exc:
         record["state"] = "failed"
         record["failure_phase"] = phase
@@ -1097,29 +1087,77 @@ def _supervise_container(command: list[str], spec: dict[str, Any], tool: str) ->
     return exit_code
 
 
-def _remove_named_container(docker_bin: str, name: str, scratch_id: str, marker: str) -> None:
+def _remove_containers_by_filters(
+    docker_bin: str,
+    filters: list[str],
+    *,
+    ps_error_prefix: str | None = None,
+    verify_error_prefix: str = "cannot verify container removal",
+    include_ids_in_error: bool = False,
+    propagate_rm_errors: bool = False,
+) -> None:
+    """Remove matching containers and confirm they are gone via a final ps scan."""
+    ps_cmd = [docker_bin, "ps", "-aq"]
+    for item in filters:
+        ps_cmd.extend(("--filter", item))
+
+    def _scan() -> list[str]:
+        try:
+            return _run_checked(ps_cmd, timeout=15).split()
+        except DockerSandboxError as exc:
+            if ps_error_prefix:
+                raise DockerSandboxError(f"{ps_error_prefix}: {exc}") from exc
+            raise
+
+    last_error: DockerSandboxError | None = None
+    ids: list[str] = []
     for attempt in range(4):
-        ids = _run_checked([
-            docker_bin, "ps", "-aq", "--filter", f"name=^/{name}$",
-            "--filter", f"label=code_auditor.scratch_id={scratch_id}",
-            "--filter", f"label=code_auditor.agent_run_id={marker}",
-        ], timeout=15).split()
+        ids = _scan()
         if not ids:
             return
         try:
             _run_checked([docker_bin, "rm", "-f", *ids], timeout=30)
+            last_error = DockerSandboxError("containers remain after removal")
         except DockerSandboxError as exc:
-            if not any(token in str(exc).casefold() for token in ("already in progress", "no such container")):
-                raise
+            last_error = exc
+            message = str(exc).casefold()
+            if "already in progress" not in message and "no such container" not in message:
+                if propagate_rm_errors:
+                    raise
+                break
         if attempt < 3:
             time.sleep(0.2 * (attempt + 1))
-    raise DockerSandboxError("cannot verify container removal")
+    else:
+        # Confirm whether the final rm succeeded before raising.
+        ids = _scan()
+        if not ids:
+            return
+
+    if include_ids_in_error and last_error is not None:
+        raise DockerSandboxError(
+            f"{verify_error_prefix} for {', '.join(ids)}: {last_error}"
+        ) from last_error
+    raise DockerSandboxError(verify_error_prefix) from last_error
+
+
+def _remove_named_container(docker_bin: str, name: str, scratch_id: str, marker: str) -> None:
+    _remove_containers_by_filters(
+        docker_bin,
+        [
+            f"name=^/{name}$",
+            f"label=code_auditor.scratch_id={scratch_id}",
+            f"label=code_auditor.agent_run_id={marker}",
+        ],
+        verify_error_prefix="cannot verify container removal",
+        propagate_rm_errors=True,
+    )
 
 
 def docker_cli_main(tool: str) -> int:
     try:
-        command = docker_cli_command(tool, sys.argv[1:], dict(os.environ))
-        spec = _load_docker_spec(os.environ[DOCKER_SPEC_ENV])
+        environ = dict(os.environ)
+        spec = _load_docker_spec(environ.get(DOCKER_SPEC_ENV, ""))
+        command = docker_cli_command(tool, sys.argv[1:], environ, spec=spec)
         if spec["schema_version"] == 2:
             return _supervise_container(command, spec, tool)
     except DockerSandboxError as exc:

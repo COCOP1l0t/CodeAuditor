@@ -40,7 +40,8 @@ def extract_json_object(text: str) -> str | None:
         depth = 0
         in_string = False
         escaped = False
-        for index, char in enumerate(stripped[candidate_start:], start=candidate_start):
+        for index in range(candidate_start, len(stripped)):
+            char = stripped[index]
             if in_string:
                 if escaped:
                     escaped = False
@@ -237,8 +238,11 @@ def is_nonfatal_sandbox_cleanup_error(error: BaseException | str) -> bool:
     """
     message = str(error).casefold()
     return (
-        "cannot remove sandbox container" in message
-        and "already in progress" in message
+        "already in progress" in message
+        and (
+            "cannot remove sandbox container" in message
+            or "sandbox container cleanup could not be verified" in message
+        )
     )
 
 

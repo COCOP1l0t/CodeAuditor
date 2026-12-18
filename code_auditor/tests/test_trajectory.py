@@ -942,3 +942,71 @@ def test_deterministic_step_does_not_clobber_last_agent_step_for_metrics(tmp_pat
     loaded = TrajectoryRecorder.load(path)
     assert loaded is not None
     assert loaded._last_agent_step == llm_step
+
+
+def test_codex_turn2_usage_does_not_overwrite_turn1_metrics() -> None:
+    recorder = TrajectoryRecorder(agent_name="codex")
+    recorder.user("multi-turn")
+    recorder.on_codex_event(
+        SimpleNamespace(
+            method="item/agentMessage/delta",
+            payload=SimpleNamespace(delta="turn 1"),
+        )
+    )
+    recorder.on_codex_event(
+        SimpleNamespace(
+            method="thread/tokenUsage/updated",
+            payload={"tokenUsage": {"total": {"inputTokens": 100, "outputTokens": 20}}},
+        )
+    )
+    recorder.on_codex_event(
+        SimpleNamespace(method="turn/completed", payload=SimpleNamespace(turn=None))
+    )
+    # Turn 2 begins emitting text, then receives a cumulative token update.
+    recorder.on_codex_event(
+        SimpleNamespace(
+            method="item/agentMessage/delta",
+            payload=SimpleNamespace(delta="turn 2"),
+        )
+    )
+    recorder.on_codex_event(
+        SimpleNamespace(
+            method="thread/tokenUsage/updated",
+            payload={"tokenUsage": {"total": {"inputTokens": 150, "outputTokens": 35}}},
+        )
+    )
+    recorder.on_codex_event(
+        SimpleNamespace(method="turn/completed", payload=SimpleNamespace(turn=None))
+    )
+    recorder.finish()
+    agent_steps = [s for s in recorder.to_dict()["steps"] if s["source"] == "agent"]
+    assert len(agent_steps) == 2
+    assert agent_steps[0]["metrics"]["prompt_tokens"] == 100
+    assert agent_steps[0]["metrics"]["completion_tokens"] == 20
+    assert agent_steps[1]["metrics"]["prompt_tokens"] == 50
+    assert agent_steps[1]["metrics"]["completion_tokens"] == 15
+
+
+def test_preseeded_usage_resume_does_not_double_count_root_metrics(tmp_path: Path) -> None:
+    output_dir = str(tmp_path / "out")
+    first_config = AuditConfig(target="/src", output_dir=output_dir, resume=True)
+    first_config.usage_stats.update({"input_tokens": 100, "output_tokens": 10, "cost_usd": 0.25})
+    root = _start_run_trajectory(first_config)
+    assert root is not None
+    _finish_run_trajectory(first_config, root)
+
+    second_config = AuditConfig(
+        target="/src", output_dir=output_dir, resume=True, usage_stats_preseeded=True
+    )
+    # Web resume pre-populates usage_stats with prior totals + new run usage.
+    second_config.usage_stats.update({"input_tokens": 150, "output_tokens": 15, "cost_usd": 0.4})
+    resumed = _start_run_trajectory(second_config)
+    assert resumed is not None
+    _finish_run_trajectory(second_config, resumed)
+
+    document = json.loads(
+        (tmp_path / "out" / "trajectories" / "trajectory.json").read_text(encoding="utf-8")
+    )
+    assert document["final_metrics"]["total_prompt_tokens"] == 150
+    assert document["final_metrics"]["total_completion_tokens"] == 15
+    assert document["final_metrics"]["total_cost_usd"] == pytest.approx(0.4)

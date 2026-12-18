@@ -217,8 +217,11 @@ async def _run_reproduce(
     )
     scratch_cm: contextlib.AbstractAsyncContextManager[DockerScratch | None]
     if config.sandbox_enabled:
-        identity = capture_repo_identity(config.target)
-        source_commit = config.poc_source_commit or identity.get("commit") or ""
+        source_commit = (
+            config.poc_source_commit
+            or capture_repo_identity(config.target).get("commit")
+            or ""
+        )
         scratch_cm = docker_scratch(
             config,
             f"stage5-{vuln_id}",
@@ -374,7 +377,7 @@ async def _run_reproduce(
                 ),
                 validate_or_export=lambda: load_retain_manifest(
                     retained_source,
-                    required_paths=("report.md", "reproduce.sh"),
+                    required_paths=("report.md",),
                     max_file_bytes=config.retain_max_file_bytes,
                     max_total_bytes=config.retain_max_total_bytes,
                 ),

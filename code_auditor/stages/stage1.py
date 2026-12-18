@@ -11,7 +11,7 @@ from ..logger import get_logger
 from ..prompts import load_prompt
 from ..stage_runtime import finalize_checkpoint
 from ..utils import format_validation_issues
-from ..validation.stage1 import validate_stage1_file, validate_stage1_outputs
+from ..validation.stage1 import validate_stage1_outputs
 from ..wiki import build_wiki_context
 
 logger = get_logger("stage1")
@@ -72,7 +72,9 @@ async def run_stage1(
         config=config,
         cwd=config.target,
         output_path=research_record_path,
-        validator=validate_stage1_file,
+        validator=lambda _path: validate_stage1_outputs(
+            research_record_path, auditing_focus_path, vuln_criteria_path
+        ),
         max_turns=200,
         log_file=paths["log"],
     )

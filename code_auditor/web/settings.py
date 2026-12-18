@@ -1,19 +1,25 @@
 """Persistent, server-side settings for the CodeAuditor web UI."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
-import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from ..config import (
-    DEFAULT_BACKEND, DEFAULT_SANDBOX_MODE, DEFAULT_SANDBOX_RUNTIME,
-    SANDBOX_MODES, SANDBOX_RUNTIMES, SandboxMode, SandboxRuntime,
+    AgentBackend,
+    DEFAULT_BACKEND,
+    DEFAULT_SANDBOX_MODE,
+    DEFAULT_SANDBOX_RUNTIME,
+    SANDBOX_MODES,
+    SANDBOX_RUNTIMES,
+    SandboxMode,
+    SandboxRuntime,
 )
-from ..secure_fs import harden_private_file
+from ..secure_fs import harden_private_file, write_private_bytes_atomic
 from ..utils import path_is_within
 
 DEFAULT_STATE_DIR = os.path.join("~", ".code_auditor")
@@ -72,7 +78,7 @@ class ModelProviderSettings:
 class WebSettings:
     config_path: str
     state_dir: str
-    backend: str
+    backend: AgentBackend
     log_level: str
     max_parallel: int
     max_concurrent_jobs: int
@@ -99,7 +105,7 @@ class WebSettings:
         max_concurrent_jobs: int = 4,
         sandbox_mode: SandboxMode = DEFAULT_SANDBOX_MODE,
         sandbox_runtime: SandboxRuntime = DEFAULT_SANDBOX_RUNTIME,
-    ) -> "WebSettings":
+    ) -> WebSettings:
         """Build validated settings for an isolated state directory."""
         root = os.path.realpath(os.path.expanduser(state_dir))
         return _validate_settings(
@@ -194,10 +200,8 @@ def load_web_settings(path: str = DEFAULT_SETTINGS_PATH) -> WebSettings:
         try:
             legacy_file.unlink()
         except OSError as exc:
-            try:
+            with contextlib.suppress(OSError):
                 config_file.unlink()
-            except OSError:
-                pass
             raise WebSettingsError(
                 f"Cannot finish settings migration from {legacy_file}: {exc}"
             ) from exc
@@ -251,11 +255,17 @@ def _validated_sandbox_runtime(value: object) -> SandboxRuntime:
     return value  # type: ignore[return-value]
 
 
+def _validated_backend(value: object) -> AgentBackend:
+    if value == "claude":
+        return "claude"
+    if value == "codex":
+        return "codex"
+    raise WebSettingsError("backend must be 'claude' or 'codex'.")
+
+
 def _validate_settings(config_path: str, raw: dict[str, Any]) -> WebSettings:
     state_dir = os.path.dirname(os.path.realpath(config_path))
-    backend = raw.get("backend")
-    if backend not in {"claude", "codex"}:
-        raise WebSettingsError("backend must be 'claude' or 'codex'.")
+    backend = _validated_backend(raw.get("backend"))
     log_level = raw.get("log_level")
     if not isinstance(log_level, str) or log_level.upper() not in _LOG_LEVELS:
         raise WebSettingsError("log_level must be DEBUG, INFO, WARNING, or ERROR.")
@@ -335,14 +345,13 @@ def update_agent_settings(
     clear_api_key: bool = False,
 ) -> WebSettings:
     """Validate and atomically persist the selected backend and provider."""
-    if backend not in _BACKENDS:
-        raise WebSettingsError("backend must be 'claude' or 'codex'.")
-    current = settings.provider(backend)
+    selected_backend = _validated_backend(backend)
+    current = settings.provider(selected_backend)
     key = "" if clear_api_key else current.api_key
     if api_key is not None:
         key = api_key
     provider = _validate_provider(
-        backend,
+        selected_backend,
         {"mode": mode, "base_url": base_url, "api_key": key, "model": model},
     )
     selected_sandbox_mode = settings.sandbox_mode
@@ -351,13 +360,22 @@ def update_agent_settings(
     selected_runtime = _validated_sandbox_runtime(
         settings.sandbox_runtime if sandbox_runtime is None else sandbox_runtime
     )
-    updated = replace(
-        settings,
-        backend=backend,
-        sandbox_mode=selected_sandbox_mode,
-        sandbox_runtime=selected_runtime,
-        **{f"{backend}_provider": provider},
-    )
+    if selected_backend == "claude":
+        updated = replace(
+            settings,
+            backend=selected_backend,
+            sandbox_mode=selected_sandbox_mode,
+            sandbox_runtime=selected_runtime,
+            claude_provider=provider,
+        )
+    else:
+        updated = replace(
+            settings,
+            backend=selected_backend,
+            sandbox_mode=selected_sandbox_mode,
+            sandbox_runtime=selected_runtime,
+            codex_provider=provider,
+        )
     _write_settings_file(updated.config_path, updated.serialized())
     os.chmod(updated.config_path, 0o600)
     return updated
@@ -416,22 +434,5 @@ def _managed_path(value: Any, key: str, state_dir: str) -> str:
 
 
 def _write_settings_file(path: str, settings: dict[str, Any]) -> None:
-    directory = os.path.dirname(path)
-    fd, temporary = tempfile.mkstemp(
-        prefix=".settings-", suffix=".tmp", dir=directory, text=True
-    )
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(settings, stream, indent=2, sort_keys=True)
-            stream.write("\n")
-        harden_private_file(temporary)
-        os.replace(temporary, path)
-        harden_private_file(path)
-    except Exception:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+    payload = json.dumps(settings, indent=2, sort_keys=True) + "\n"
+    write_private_bytes_atomic(path, payload.encode("utf-8"))

@@ -12,6 +12,7 @@ the commit-stamped output directory would collide.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -226,7 +227,9 @@ async def _run_git_command(
             stderr=asyncio.subprocess.STDOUT,
             start_new_session=os.name != "nt",
             creationflags=(
-                subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if os.name == "nt"
+                else 0
             ),
             env=env,
         )
@@ -284,6 +287,7 @@ async def _checkout_recorded_revision(
     branch: str,
 ) -> None:
     """Checkout the recorded superproject commit and its exact submodules."""
+    checkout_args: tuple[str, ...]
     if await asyncio.to_thread(_local_branch_points_to, target, branch, commit):
         checkout_target = branch
         checkout_args = ("checkout", branch)
@@ -416,11 +420,13 @@ def _snapshot_reproduction_reference(
                         "The active Disclosure reference exceeds retention limits."
                     )
                 destination_path = copied_root / name
-                with os.fdopen(source_fd, "rb", closefd=False) as source_stream:
-                    with destination_path.open("xb") as destination_stream:
-                        shutil.copyfileobj(
-                            source_stream, destination_stream, length=1024 * 1024
-                        )
+                with (
+                    os.fdopen(source_fd, "rb", closefd=False) as source_stream,
+                    destination_path.open("xb") as destination_stream,
+                ):
+                    shutil.copyfileobj(
+                        source_stream, destination_stream, length=1024 * 1024
+                    )
                 executable = bool(source_stat.st_mode & stat.S_IXUSR)
                 os.chmod(destination_path, 0o500 if executable else 0o400)
             finally:
@@ -505,7 +511,7 @@ async def _remove_reproduction_worktree(repo: str, destination: str) -> None:
 class AuditJob:
     """State and lifecycle for one audit or reproduction job."""
 
-    def __init__(self, manager: "AuditJobManager", kind: str) -> None:
+    def __init__(self, manager: AuditJobManager, kind: str) -> None:
         self.manager = manager
         self.store = manager.store
         self.bus = EventBus()
@@ -547,6 +553,32 @@ class AuditJob:
 
     # ── events ────────────────────────────────────────────────────────────
 
+    def _runtime_metadata(self) -> dict[str, Any]:
+        """Shared runtime configuration and timing fields for job events and snapshots."""
+        cfg = self.config
+        return {
+            "run_id": self.run_id,
+            "backend": cfg.backend if cfg else "",
+            "model": cfg.model if cfg else None,
+            "provider_mode": cfg.provider_mode if cfg else "",
+            "sandbox_runtime": cfg.sandbox_runtime if cfg else None,
+            "sandbox_mode": (
+                sandbox_mode_from_flags(
+                    cfg.sandbox_enabled,
+                    cfg.sandbox_network_enabled,
+                )
+                if cfg
+                else ""
+            ),
+            "backends_used": list(cfg.backends_used) if cfg else [],
+            "models_used": list(cfg.models_used) if cfg else [],
+            "started_at": self.started_at,
+            "duration_seconds": self.duration_seconds,
+            "active_started_at": self.active_started_at,
+            "duration_known": self.duration_known,
+            "history_persist_pending": self.history_persist_pending,
+        }
+
     def publish_job_event(self, **extra: object) -> None:
         """Publish a lifecycle event to the job bus and the global job bus."""
         event = {
@@ -555,26 +587,7 @@ class AuditJob:
             "kind": self.kind,
             "status": self.state,
             "error": self.error,
-            "run_id": self.run_id,
-            "backend": self.config.backend if self.config else "",
-            "model": self.config.model if self.config else None,
-            "provider_mode": self.config.provider_mode if self.config else "",
-            "sandbox_runtime": self.config.sandbox_runtime if self.config else None,
-            "sandbox_mode": (
-                sandbox_mode_from_flags(
-                    self.config.sandbox_enabled,
-                    self.config.sandbox_network_enabled,
-                )
-                if self.config
-                else ""
-            ),
-            "backends_used": list(self.config.backends_used) if self.config else [],
-            "models_used": list(self.config.models_used) if self.config else [],
-            "started_at": self.started_at,
-            "duration_seconds": self.duration_seconds,
-            "active_started_at": self.active_started_at,
-            "duration_known": self.duration_known,
-            "history_persist_pending": self.history_persist_pending,
+            **self._runtime_metadata(),
             **extra,
         }
         self.bus.publish(event)
@@ -746,27 +759,8 @@ class AuditJob:
             "error": self.error,
             "target": self.config.target if self.config else "",
             "output_dir": self.config.output_dir if self.config else "",
-            "started_at": self.started_at,
             "ended_at": self.ended_at,
-            "duration_seconds": self.duration_seconds,
-            "active_started_at": self.active_started_at,
-            "duration_known": self.duration_known,
-            "history_persist_pending": self.history_persist_pending,
-            "run_id": self.run_id,
-            "backend": self.config.backend if self.config else "",
-            "model": self.config.model if self.config else None,
-            "provider_mode": self.config.provider_mode if self.config else "",
-            "sandbox_runtime": self.config.sandbox_runtime if self.config else None,
-            "sandbox_mode": (
-                sandbox_mode_from_flags(
-                    self.config.sandbox_enabled,
-                    self.config.sandbox_network_enabled,
-                )
-                if self.config
-                else ""
-            ),
-            "backends_used": list(self.config.backends_used) if self.config else [],
-            "models_used": list(self.config.models_used) if self.config else [],
+            **self._runtime_metadata(),
             "usage_stats": dict(self.config.usage_stats) if self.config else {},
             "stages": self.reporter.snapshot(),
             "reproduction_candidate": self.reproduction_candidate,
@@ -1267,7 +1261,7 @@ class AuditJob:
             )
             checkpoint = CheckpointManager(output_dir, resume=False)
             self.reproduction_reports = await run_stage5(
-                [str(vuln_path)], self.config, checkpoint
+                [str(vuln_path)], config, checkpoint
             )
             report_candidates = [Path(path) for path in self.reproduction_reports]
             for possible in (
@@ -1326,7 +1320,7 @@ class AuditJob:
                 6, "Analyzing current source and preparing Disclosure update"
             )
             assessment = await run_reproduction_review(
-                self.config,
+                config,
                 candidate=candidate,
                 result_path=result_path,
                 retest_report_path=str(retest_report),
@@ -1625,10 +1619,11 @@ class AuditJobManager:
     ) -> AuditJob:
         """Start restoring a cancelled audit in its original output directory."""
         self._prune_finished_jobs()
-        if self.store is None:
+        store = self.store
+        if store is None:
             raise JobValidationError("The history database is unavailable.")
 
-        run = self.store.get_run(run_id)
+        run = store.get_run(run_id)
         if run is None:
             raise JobValidationError(f"Run not found: {run_id}")
         run_status = str(run.get("status") or "")
@@ -1681,10 +1676,8 @@ class AuditJobManager:
             git_url = "https://" + rel.replace(os.sep, "/")
             recorded_url = str(run.get("repo_url") or "").strip()
             if recorded_url:
-                try:
+                with contextlib.suppress(RepoError):
                     git_url = validate_remote_repo_url(recorded_url)
-                except RepoError:
-                    pass
             max_parallel = run.get("max_parallel")
             target_au_count = run.get("target_au_count")
             if not isinstance(max_parallel, int) or not 1 <= max_parallel <= 16:
@@ -1717,7 +1710,7 @@ class AuditJobManager:
             config = job._build_preliminary_config(clone_params, target, wiki_path)
             job.duration_seconds = max(float(run.get("duration_seconds") or 0), 0.0)
             job.duration_known = bool(run.get("duration_known", True))
-            if not self.store.resume_cancelled_run(
+            if not store.resume_cancelled_run(
                 run_id,
                 resumed_at=job.active_started_at,
                 backend=config.backend,
@@ -1771,7 +1764,7 @@ class AuditJobManager:
         def _known_disclosures_excluding_current_output() -> tuple[dict[str, Any], ...]:
             current_output = os.path.realpath(output_dir)
             retained: list[dict[str, Any]] = []
-            for entry in self.store.disclosure_dedupe_index():
+            for entry in store.disclosure_dedupe_index():
                 belongs_to_current = False
                 try:
                     links = json.loads(str(entry.get("artifact_links") or "[]"))
@@ -2024,14 +2017,14 @@ class AuditJobManager:
         provider_api_key: str | None,
     ) -> list[str]:
         """Apply one provider selection to every active audit/reproduction job."""
-        switched: list[str] = []
-        for job in self._active_jobs():
+        return [
+            job.job_key
+            for job in self._active_jobs()
             if job.hot_switch_agent_settings(
                 backend=backend,
                 model=model,
                 provider_mode=provider_mode,
                 provider_base_url=provider_base_url,
                 provider_api_key=provider_api_key,
-            ):
-                switched.append(job.job_key)
-        return switched
+            )
+        ]

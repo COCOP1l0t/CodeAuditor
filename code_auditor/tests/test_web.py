@@ -25,7 +25,6 @@ from code_auditor.db import (
     RUN_DONE,
     RUN_FAILED,
     RUN_KIND_MAINTENANCE,
-    RUN_RUNNING,
     RUN_SUPERSEDED,
     AuditStore,
     compute_target_key,
@@ -2424,9 +2423,11 @@ def test_slop_disclosure_terminal_starts_from_registered_stage5_artifact(
             "token": "wrong",
         }
     )
-    with pytest.raises(WebSocketDisconnect) as bad_token:
-        with client.websocket_connect(f"/ws/disclosure-terminal?{bad_token_params}"):
-            pass
+    with (
+        pytest.raises(WebSocketDisconnect) as bad_token,
+        client.websocket_connect(f"/ws/disclosure-terminal?{bad_token_params}"),
+    ):
+        pass
     assert bad_token.value.code == 1008
 
     missing_params = urlencode(
@@ -2436,11 +2437,13 @@ def test_slop_disclosure_terminal_starts_from_registered_stage5_artifact(
             "token": token,
         }
     )
-    with client.websocket_connect(
-        f"/ws/disclosure-terminal?{missing_params}"
-    ) as websocket:
-        with pytest.raises(WebSocketDisconnect) as missing_target:
-            websocket.receive_json()
+    with (
+        client.websocket_connect(
+            f"/ws/disclosure-terminal?{missing_params}"
+        ) as websocket,
+        pytest.raises(WebSocketDisconnect) as missing_target,
+    ):
+        websocket.receive_json()
     assert missing_target.value.code == 1008
     assert missing_target.value.reason == "Disclosure terminal target not found."
 
@@ -2452,18 +2455,22 @@ def test_poc_terminal_websocket_rejects_bad_token_and_origin(tmp_path) -> None:
     client = TestClient(app)
     token = client.get("/api/config").json()["terminal_token"]
 
-    with pytest.raises(WebSocketDisconnect) as bad_token:
-        with client.websocket_connect(f"/ws/terminal/{run_id}/H-01?token=wrong"):
-            pass
+    with (
+        pytest.raises(WebSocketDisconnect) as bad_token,
+        client.websocket_connect(f"/ws/terminal/{run_id}/H-01?token=wrong"),
+    ):
+        pass
     assert bad_token.value.code == 1008
     assert bad_token.value.reason == "Terminal authorization failed."
 
-    with pytest.raises(WebSocketDisconnect) as bad_origin:
-        with client.websocket_connect(
+    with (
+        pytest.raises(WebSocketDisconnect) as bad_origin,
+        client.websocket_connect(
             f"/ws/terminal/{run_id}/H-01?token={token}",
             headers={"origin": "https://attacker.example"},
-        ):
-            pass
+        ),
+    ):
+        pass
     assert bad_origin.value.code == 1008
     assert bad_origin.value.reason == "Terminal authorization failed."
 

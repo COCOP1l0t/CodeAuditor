@@ -13,30 +13,28 @@ import sqlite3
 import stat
 import time
 from contextlib import asynccontextmanager, suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Literal
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, Query, Response, WebSocket
 from fastapi.responses import (
     FileResponse,
-    JSONResponse,
     PlainTextResponse,
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ..config import AuditConfig, SandboxRuntime
+from ..config import AgentBackend, SandboxMode, SandboxRuntime
 from ..runtime_capabilities import stage56_execution_capability
 from ..sandbox_records import list_sandbox_executions
 from ..db import (
     DEFAULT_DB_PATH,
     DISCLOSURE_TRASH_RETENTION_DAYS,
-    RUN_CANCELLED,
-    RUN_FAILED,
     RUN_KIND_MAINTENANCE,
     RUN_RUNNING,
     AuditStore,
@@ -154,7 +152,7 @@ class ReproductionStartRequest(StrictRequest):
     )
 
     @model_validator(mode="after")
-    def validate_identity(self) -> "ReproductionStartRequest":
+    def validate_identity(self) -> ReproductionStartRequest:
         disclosure = bool(self.project and self.dedupe_key)
         legacy = bool(self.run_id is not None and self.vuln_id)
         has_disclosure_fields = self.project is not None or self.dedupe_key is not None
@@ -617,110 +615,141 @@ def _apply_provider_settings(settings: WebSettings, store: AuditStore) -> WebSet
     return updated
 
 
-def create_app(
-    db_path: str | None = None,
-    *,
-    web_settings: WebSettings | None = None,
-    config_path: str = DEFAULT_SETTINGS_PATH,
-) -> FastAPI:
-    settings = web_settings or load_web_settings(config_path)
-    store = AuditStore(
-        db_path or DEFAULT_DB_PATH,
-        managed_results_dir=settings.results_dir,
-    )
-    settings = _apply_provider_settings(settings, store)
+_NO_STORE_STATIC_PATHS = frozenset(
+    {
+        "/api/config",
+        "/api/dashboard",
+        "/api/settings",
+        "/api/sandbox/capability",
+    }
+)
+_NO_STORE_API_PATTERNS = (
+    re.compile(r"/api/audit/\d+/processes"),
+    re.compile(r"/api/runs/\d+/(planner|outbox)"),
+)
 
-    async def purge_disclosure_trash() -> None:
-        while True:
-            await asyncio.sleep(3600)
-            try:
-                purged = await asyncio.to_thread(store.purge_expired_disclosures)
-                if purged:
-                    logger.info(
-                        "Permanently removed %d expired Disclosure records and "
-                        "linked Stage 5/6 artifacts.",
-                        purged,
-                    )
-            except Exception:
-                logger.exception("Failed to purge expired Disclosure trash records.")
 
-    async def _resume_interrupted_runs(run_ids: list[int]) -> None:
-        auto_resume = os.environ.get(
-            "CODE_AUDITOR_AUTO_RESUME_INTERRUPTED", "1"
-        ).strip().lower() not in {"0", "false", "no", "off"}
-        if not auto_resume:
-            return
-        provider = settings.provider()
-        for run_id in run_ids:
-            try:
-                await manager.resume_cancelled(
-                    run_id,
-                    repos_dir=settings.repos_dir,
-                    results_dir=settings.results_dir,
-                    wikis_dir=settings.wikis_dir,
-                    backend=settings.backend,  # type: ignore[arg-type]
-                    provider_mode=provider.mode,
-                    provider_base_url=provider.base_url or None,
-                    provider_api_key=provider.api_key or None,
-                    model=provider.model if provider.mode == "custom" else None,
-                    sandbox_mode=settings.sandbox_mode,
-                    sandbox_runtime=settings.sandbox_runtime,
-                )
-                logger.info("Automatically resumed interrupted audit run #%d.", run_id)
-            except Exception:
-                logger.exception(
-                    "Could not automatically resume interrupted audit run #%d.",
-                    run_id,
-                )
+def _json_or_fallback(value: object, fallback: object) -> object:
+    if not isinstance(value, str):
+        return value if value is not None else fallback
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return fallback
 
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI):
-        interrupted_run_ids = manager.recover_interrupted_runs()
-        await _resume_interrupted_runs(interrupted_run_ids)
-        purge_task = asyncio.create_task(purge_disclosure_trash())
+
+def _collect_trajectory_index(output_dir: str) -> dict:
+    """Build the light trajectory index returned by ``/api/history/{run_id}/trajectory``."""
+    base = Path(output_dir) / "trajectories"
+    if not base.is_dir():
+        return {"root": None, "children": [], "blobs": []}
+
+    root: dict | None = None
+    root_path = base / "trajectory.json"
+    try:
+        root_size = root_path.stat().st_size if root_path.is_file() else None
+    except OSError:
+        root_size = None
+    if root_size is not None and root_size <= _TRAJECTORY_FILE_LIMIT:
         try:
-            yield
-        finally:
-            await manager.shutdown()
-            purge_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await purge_task
+            loaded = json.loads(root_path.read_text(encoding="utf-8"))
+            root = loaded if isinstance(loaded, dict) else None
+        except (OSError, ValueError):
+            root = None
 
-    app = FastAPI(title="CodeAuditor", lifespan=lifespan)
-    app.state.store = store
-    app.state.web_settings = settings
-    manager = AuditJobManager(
-        store=store, max_concurrent_jobs=settings.max_concurrent_jobs
-    )
-    app.state.manager = manager
-    app.state.terminal_token = secrets.token_urlsafe(32)
-    app.state.local_directory_selections = {}
-    app.state.active_terminals = 0
-    # One process-wide log handler routes records to the owning job's bus.
-    install_web_log_handler(manager.bus_for_job)
+    children: list[dict] = []
+    for path in sorted(base.rglob("*.json")):
+        if path == root_path or not path.is_file():
+            continue
+        relative = path.relative_to(base).as_posix()
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        entry: dict = {
+            "path": relative,
+            "bytes": size,
+            # ``write`` renames ATIF-invalid documents; keep them visible
+            # for diagnosis but never let a consumer mistake them for a
+            # valid trajectory.
+            "valid": not path.name.endswith(".invalid.json"),
+        }
+        if size <= _TRAJECTORY_FILE_LIMIT:
+            try:
+                document = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                document = None
+            if isinstance(document, dict):
+                steps = document.get("steps")
+                entry["steps"] = len(steps) if isinstance(steps, list) else 0
+                agent = document.get("agent")
+                if isinstance(agent, dict):
+                    entry["agent"] = agent.get("name")
+                    entry["model_name"] = agent.get("model_name")
+                entry["trajectory_id"] = document.get("trajectory_id")
+        children.append(entry)
+        if len(children) >= _TRAJECTORY_MAX_CHILDREN:
+            break
 
-    def jobs_snapshot() -> list[dict]:
+    # Blobs are content-addressed next to the document that spilled them,
+    # so they can live under a child directory as well as at the root.
+    blobs: list[dict] = []
+    for path in sorted(base.rglob("blobs/*")):
+        if not path.is_file():
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        blobs.append({"path": path.relative_to(base).as_posix(), "bytes": size})
+
+    return {"root": root, "children": children, "blobs": blobs}
+
+
+@dataclass
+class _AppContext:
+    """Shared state and helpers for route registrars attached to one FastAPI app."""
+
+    app: FastAPI
+    store: AuditStore
+    manager: AuditJobManager
+
+    @property
+    def settings(self) -> WebSettings:
+        return self.app.state.web_settings
+
+    @settings.setter
+    def settings(self, updated: WebSettings) -> None:
+        self.app.state.web_settings = updated
+
+    def resume_kwargs(self) -> dict:
+        settings = self.settings
+        provider = settings.provider()
+        return {
+            "repos_dir": settings.repos_dir,
+            "results_dir": settings.results_dir,
+            "wikis_dir": settings.wikis_dir,
+            "backend": settings.backend,
+            "provider_mode": provider.mode,
+            "provider_base_url": provider.base_url or None,
+            "provider_api_key": provider.api_key or None,
+            "model": provider.model if provider.mode == "custom" else None,
+            "sandbox_mode": settings.sandbox_mode,
+            "sandbox_runtime": settings.sandbox_runtime,
+        }
+
+    def jobs_snapshot(self) -> list[dict]:
         """Combine Web-owned jobs with externally owned maintenance runs."""
         jobs = [
             {**status, "controllable": True, "source": "web"}
-            for status in manager.list_jobs()
+            for status in self.manager.list_jobs()
         ]
         known_run_ids = {
             int(job["run_id"])
             for job in jobs
             if job.get("kind") == JOB_AUDIT and job.get("run_id") is not None
         }
-
-        def json_value(value: object, fallback: object) -> object:
-            if not isinstance(value, str):
-                return value if value is not None else fallback
-            try:
-                decoded = json.loads(value)
-            except (TypeError, ValueError):
-                return fallback
-            return decoded
-
-        for run in store.list_running_maintenance_runs():
+        for run in self.store.list_running_maintenance_runs():
             run_id = int(run["id"])
             if run_id in known_run_ids:
                 continue
@@ -741,9 +770,9 @@ def create_app(
                     "run_id": run_id,
                     "backend": str(run.get("backend") or ""),
                     "model": run.get("model"),
-                    "backends_used": json_value(run.get("backends_used"), []),
-                    "models_used": json_value(run.get("models_used"), []),
-                    "usage_stats": json_value(run.get("usage_stats"), {}),
+                    "backends_used": _json_or_fallback(run.get("backends_used"), []),
+                    "models_used": _json_or_fallback(run.get("models_used"), []),
+                    "usage_stats": _json_or_fallback(run.get("usage_stats"), {}),
                     "stages": [],
                     "reproduction_candidate": None,
                     "reproduction_reports": [],
@@ -754,11 +783,12 @@ def create_app(
         return jobs
 
     async def require_sandbox_environment(
-        backend: str, sandbox_mode: str, runtime: SandboxRuntime
+        self,
+        backend: AgentBackend,
+        sandbox_mode: SandboxMode,
+        runtime: SandboxRuntime,
     ) -> None:
-        platform_capability = stage56_execution_capability(
-            sandbox_mode, runtime  # type: ignore[arg-type]
-        )
+        platform_capability = stage56_execution_capability(sandbox_mode, runtime)
         if not platform_capability.available:
             raise HTTPException(status_code=400, detail=platform_capability.reason)
         if sandbox_mode == "local-worktree":
@@ -775,31 +805,64 @@ def create_app(
                 ),
             )
 
-    @app.middleware("http")
-    async def require_web_asset_revalidation(request, call_next):
-        """Prevent an old app.js from being paired with a newer index page."""
-        response = await call_next(request)
-        if request.url.path == "/":
-            response.headers["Cache-Control"] = "no-store"
-        elif request.url.path.startswith("/static/"):
-            response.headers["Cache-Control"] = "no-cache"
-        elif (
-            request.url.path
-            in {
-                "/api/config",
-                "/api/dashboard",
-                "/api/settings",
-                "/api/sandbox/capability",
-            }
-            or re.fullmatch(r"/api/audit/\d+/processes", request.url.path)
-            or re.fullmatch(r"/api/runs/\d+/(planner|outbox)", request.url.path)
-            or (
-                request.url.path.startswith("/api/")
-                and request.url.path.endswith("/sandbox-executions")
+    def audit_job_or_404(self, run_id: int) -> AuditJob:
+        job = self.manager.get_job(str(run_id))
+        if job is None or job.kind != JOB_AUDIT:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No active or recent audit job for run {run_id}.",
             )
-        ):
-            response.headers["Cache-Control"] = "no-store"
-        return response
+        return job
+
+    def reproduction_job_or_404(self, job_key: str) -> AuditJob:
+        if re.fullmatch(r"repro-[0-9a-f]{12}", job_key) is None:
+            raise HTTPException(status_code=404, detail="Reproduction job not found.")
+        job = self.manager.get_job(job_key)
+        if job is None or job.kind != JOB_REPRODUCTION:
+            raise HTTPException(
+                status_code=404,
+                detail="No active or recent reproduction job with that id.",
+            )
+        return job
+
+    def reproduction_record_or_404(self, job_key: str) -> dict:
+        if re.fullmatch(r"repro-[0-9a-f]{12}", job_key) is None:
+            raise HTTPException(status_code=404, detail="Reproduction job not found.")
+        record = self.store.get_reproduction(job_key)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Reproduction job not found.")
+        return record
+
+    def reproduction_output_or_404(self, job_key: str) -> str:
+        job = self.manager.get_job(job_key)
+        if job is not None and job.kind == JOB_REPRODUCTION and job.config is not None:
+            output_dir = job.config.output_dir
+        else:
+            record = self.reproduction_record_or_404(job_key)
+            root = os.path.realpath(str(record.get("output_dir") or ""))
+            if not path_is_within(root, self.settings.reproductions_dir):
+                raise HTTPException(
+                    status_code=404, detail="Reproduction output not found."
+                )
+            output_dir = os.path.join(root, "output")
+        if not os.path.isdir(output_dir):
+            raise HTTPException(
+                status_code=404, detail="The reproduction has no output yet."
+            )
+        return output_dir
+
+    def get_history_run(self, run_id: int) -> dict:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+        run["stages"] = _run_stage_summary(run)
+        return run
+
+
+def _register_config_and_settings_routes(ctx: _AppContext) -> None:
+    app = ctx.app
+    store = ctx.store
+    manager = ctx.manager
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
@@ -809,6 +872,7 @@ def create_app(
 
     @app.get("/api/config")
     def get_config() -> dict:
+        settings = ctx.settings
         return {
             "defaults": {
                 "max_parallel": settings.max_parallel,
@@ -826,7 +890,7 @@ def create_app(
     @app.get("/api/settings")
     def get_agent_settings() -> dict:
         return {
-            **settings.public_agent_settings(),
+            **ctx.settings.public_agent_settings(),
             "secret_key": store.secret_key_info(),
         }
 
@@ -867,11 +931,12 @@ def create_app(
     @app.get("/api/dashboard")
     def get_dashboard() -> dict:
         """Compact operational summary for the Web landing page."""
+        settings = ctx.settings
         recent_runs, _total = store.list_runs(limit=6)
         return {
             **store.dashboard_summary(),
             "recent_runs": recent_runs,
-            "jobs": jobs_snapshot(),
+            "jobs": ctx.jobs_snapshot(),
             "repositories": {
                 "total": len(list_cloned_repos(settings.repos_dir)),
             },
@@ -885,7 +950,7 @@ def create_app(
     @app.get("/api/sandbox/capability")
     async def get_sandbox_capability(
         backend: Literal["claude", "codex"] = Query(...),
-        runtime: SandboxRuntime = Query("docker-default"),
+        runtime: SandboxRuntime = "docker-default",
     ) -> dict:
         runtimes: dict[str, dict] = {}
         for candidate_runtime in ("docker-default", "runc", "runsc"):
@@ -899,9 +964,7 @@ def create_app(
                 runtimes[candidate_runtime] = capability.public()
             else:
                 runtimes[candidate_runtime] = platform_capability.public()
-        local_worktree = stage56_execution_capability(
-            "local-worktree", runtime
-        )
+        local_worktree = stage56_execution_capability("local-worktree", runtime)
         return {
             "backend": backend,
             "server_environment": True,
@@ -912,13 +975,13 @@ def create_app(
 
     @app.put("/api/settings")
     async def put_agent_settings(request: AgentSettingsRequest) -> dict:
-        nonlocal settings
-        sandbox_mode = request.sandbox_mode or settings.sandbox_mode
-        runtime = request.sandbox_runtime or settings.sandbox_runtime
-        await require_sandbox_environment(request.backend, sandbox_mode, runtime)
+        current_settings = ctx.settings
+        sandbox_mode = request.sandbox_mode or current_settings.sandbox_mode
+        runtime = request.sandbox_runtime or current_settings.sandbox_runtime
+        await ctx.require_sandbox_environment(request.backend, sandbox_mode, runtime)
         try:
-            settings = update_agent_settings(
-                settings,
+            updated_settings = update_agent_settings(
+                current_settings,
                 backend=request.backend,
                 mode=request.mode,
                 base_url=request.base_url,
@@ -930,32 +993,38 @@ def create_app(
             )
         except (OSError, WebSettingsError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        app.state.web_settings = settings
-        provider = settings.provider()
+        ctx.settings = updated_settings
+        provider = updated_settings.provider()
         # Provider credentials live in the database, never in settings.json.
         secret_key_created = await asyncio.to_thread(
             store.save_provider_settings,
-            settings.backend,
+            updated_settings.backend,
             mode=provider.mode,
             base_url=provider.base_url,
             api_key=provider.api_key,
             model=provider.model,
         )
         switched_jobs = manager.hot_switch_agent_settings(
-            backend=settings.backend,  # type: ignore[arg-type]
+            backend=updated_settings.backend,
             model=provider.model if provider.mode == "custom" else None,
             provider_mode=provider.mode,
             provider_base_url=provider.base_url or None,
             provider_api_key=provider.api_key or None,
         )
-        response = settings.public_agent_settings()
+        response = updated_settings.public_agent_settings()
         response["active_jobs_updated"] = len(switched_jobs)
         response["secret_key_created"] = bool(secret_key_created)
         response["secret_key"] = store.secret_key_info()
         return response
 
+
+def _register_audit_and_job_routes(ctx: _AppContext) -> None:
+    app = ctx.app
+    manager = ctx.manager
+
     @app.post("/api/audit", status_code=202)
     async def start_audit(request: AuditStartRequest) -> dict:
+        settings = ctx.settings
         target_choices = sum(
             bool(value)
             for value in (
@@ -999,7 +1068,7 @@ def create_app(
                 git_url = validate_remote_repo_url(request.git_url or "")
             except RepoError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        await require_sandbox_environment(
+        await ctx.require_sandbox_environment(
             settings.backend, settings.sandbox_mode, settings.sandbox_runtime
         )
         provider = settings.provider()
@@ -1031,30 +1100,21 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(e)) from e
         return job.status()
 
-    def _audit_job_or_404(run_id: int) -> AuditJob:
-        job = manager.get_job(str(run_id))
-        if job is None or job.kind != JOB_AUDIT:
-            raise HTTPException(
-                status_code=404,
-                detail=f"No active or recent audit job for run {run_id}.",
-            )
-        return job
-
     @app.post("/api/audit/{run_id}/stop")
     def stop_audit(run_id: int) -> dict:
-        job = _audit_job_or_404(run_id)
+        job = ctx.audit_job_or_404(run_id)
         if not job.stop():
             raise HTTPException(status_code=409, detail="That audit is not running.")
         return job.status()
 
     @app.get("/api/audit/{run_id}/status")
     def audit_status(run_id: int) -> dict:
-        return _audit_job_or_404(run_id).status()
+        return ctx.audit_job_or_404(run_id).status()
 
     @app.get("/api/audit/{run_id}/processes")
     def audit_processes(run_id: int) -> dict:
         try:
-            return _audit_job_or_404(run_id).process_tree()
+            return ctx.audit_job_or_404(run_id).process_tree()
         except JobConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -1063,13 +1123,13 @@ def create_app(
         run_id: int,
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> StreamingResponse:
-        return _sse_stream(_audit_job_or_404(run_id).bus, last_event_id)
+        return _sse_stream(ctx.audit_job_or_404(run_id).bus, last_event_id)
 
     @app.get("/api/jobs")
     def list_jobs() -> dict:
         """Active and recently finished jobs (sidebar + History live badges)."""
         return {
-            "jobs": jobs_snapshot(),
+            "jobs": ctx.jobs_snapshot(),
             "external_maintenance_supported": True,
         }
 
@@ -1080,7 +1140,11 @@ def create_app(
         """Run-tagged lifecycle events for every job."""
         return _sse_stream(manager.bus, last_event_id)
 
-    # ── Standalone reproduction ────────────────────────────────────────────
+
+def _register_reproduction_routes(ctx: _AppContext) -> None:
+    app = ctx.app
+    store = ctx.store
+    manager = ctx.manager
 
     @app.get("/api/reproduction/candidates")
     def reproduction_candidates() -> dict:
@@ -1098,7 +1162,8 @@ def create_app(
 
     @app.post("/api/reproduction/{job_key}/apply")
     def apply_reproduction_draft(job_key: str) -> dict:
-        record = _reproduction_record_or_404(job_key)
+        settings = ctx.settings
+        record = ctx.reproduction_record_or_404(job_key)
         if record.get("state") != "done" or record.get("outcome") != "reproduced":
             raise HTTPException(
                 status_code=409,
@@ -1206,7 +1271,100 @@ def create_app(
             "entry": store.get_reproduction(job_key),
         }
 
-    # ── CVE catalogue and interactive PoC terminals ───────────────────────
+    @app.post("/api/reproduction", status_code=202)
+    async def start_reproduction(request: ReproductionStartRequest) -> dict:
+        settings = ctx.settings
+        await ctx.require_sandbox_environment(
+            settings.backend, settings.sandbox_mode, settings.sandbox_runtime
+        )
+        provider = settings.provider()
+        try:
+            job = await manager.start_reproduction(
+                ReproductionStartParams(
+                    project=request.project or "",
+                    dedupe_key=request.dedupe_key or "",
+                    run_id=request.run_id,
+                    vuln_id=request.vuln_id or "",
+                    backend=settings.backend,
+                    model=provider.model if provider.mode == "custom" else None,
+                    provider_mode=provider.mode,
+                    provider_base_url=provider.base_url or None,
+                    provider_api_key=provider.api_key or None,
+                    log_level=settings.log_level,
+                    reproductions_dir=settings.reproductions_dir,
+                    repos_dir=settings.repos_dir,
+                    wikis_dir=settings.wikis_dir,
+                    sandbox_mode=settings.sandbox_mode,
+                    sandbox_runtime=settings.sandbox_runtime,
+                )
+            )
+        except JobValidationError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        except JobConflictError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        return job.status()
+
+    @app.post("/api/reproduction/{job_key}/stop")
+    def stop_reproduction(job_key: str) -> dict:
+        job = ctx.reproduction_job_or_404(job_key)
+        if not job.stop():
+            raise HTTPException(
+                status_code=409, detail="That reproduction is not running."
+            )
+        return job.status()
+
+    @app.get("/api/reproduction/{job_key}/status")
+    def reproduction_status(job_key: str) -> dict:
+        job = manager.get_job(job_key)
+        if job is not None and job.kind == JOB_REPRODUCTION:
+            return job.status()
+        return ctx.reproduction_record_or_404(job_key)
+
+    @app.get("/api/reproduction/{job_key}/events")
+    def reproduction_events(
+        job_key: str,
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        return _sse_stream(ctx.reproduction_job_or_404(job_key).bus, last_event_id)
+
+    @app.get("/api/reproduction/{job_key}/results")
+    def reproduction_results(job_key: str) -> dict:
+        return _scan_results(ctx.reproduction_output_or_404(job_key))
+
+    @app.get("/api/reproduction/{job_key}/agent-log")
+    def reproduction_agent_log(
+        job_key: str,
+        download: bool = Query(default=False),
+    ):
+        return _agent_log_response(ctx.reproduction_output_or_404(job_key), download)
+
+    @app.get("/api/reproduction/{job_key}/results/file")
+    def reproduction_result_file(
+        job_key: str,
+        path: str = Query(min_length=1, max_length=4096),
+    ) -> PlainTextResponse:
+        return _output_file_response(
+            ctx.reproduction_output_or_404(job_key), path, download=False
+        )
+
+    @app.get("/api/reproduction/{job_key}/sandbox-executions")
+    def reproduction_sandbox_executions(job_key: str) -> dict:
+        job = ctx.reproduction_job_or_404(job_key)
+        records = (
+            list_sandbox_executions(job.config.output_dir, job_key=job_key)
+            if job.config
+            else []
+        )
+        return {
+            "executions": records,
+            "total": len(records),
+            "coverage": "recorded-container-launches",
+        }
+
+
+def _register_cve_and_terminal_routes(ctx: _AppContext) -> None:
+    app = ctx.app
+    store = ctx.store
 
     @app.get("/api/cves")
     def list_cves(
@@ -1218,10 +1376,11 @@ def create_app(
         ),
     ) -> dict:
         entries = store.list_cves(project=project)
+        all_entries = entries if project is None else store.list_cves()
         return {
             "entries": entries,
             "total": len(entries),
-            "projects": sorted({entry["project"] for entry in store.list_cves()}),
+            "projects": sorted({entry["project"] for entry in all_entries}),
         }
 
     @app.get("/api/cves/candidates")
@@ -1298,9 +1457,10 @@ def create_app(
             await websocket.close(code=1008, reason="Terminal session limit reached.")
             return
         candidate = resolve_candidate()
+        results_dir = ctx.settings.results_dir
         if candidate is None or not (
-            path_is_within(candidate["output_dir"], settings.results_dir)
-            and path_is_within(candidate["poc_dir"], settings.results_dir)
+            path_is_within(candidate["output_dir"], results_dir)
+            and path_is_within(candidate["poc_dir"], results_dir)
         ):
             await websocket.accept()
             await websocket.close(code=1008, reason=missing_reason)
@@ -1358,134 +1518,20 @@ def create_app(
             missing_reason="Disclosure terminal target not found.",
         )
 
-    @app.post("/api/reproduction", status_code=202)
-    async def start_reproduction(request: ReproductionStartRequest) -> dict:
-        await require_sandbox_environment(
-            settings.backend, settings.sandbox_mode, settings.sandbox_runtime
-        )
-        provider = settings.provider()
-        try:
-            job = await manager.start_reproduction(
-                ReproductionStartParams(
-                    project=request.project or "",
-                    dedupe_key=request.dedupe_key or "",
-                    run_id=request.run_id,
-                    vuln_id=request.vuln_id or "",
-                    backend=settings.backend,
-                    model=provider.model if provider.mode == "custom" else None,
-                    provider_mode=provider.mode,
-                    provider_base_url=provider.base_url or None,
-                    provider_api_key=provider.api_key or None,
-                    log_level=settings.log_level,
-                    reproductions_dir=settings.reproductions_dir,
-                    repos_dir=settings.repos_dir,
-                    wikis_dir=settings.wikis_dir,
-                    sandbox_mode=settings.sandbox_mode,
-                    sandbox_runtime=settings.sandbox_runtime,
-                )
-            )
-        except JobValidationError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-        except JobConflictError as e:
-            raise HTTPException(status_code=409, detail=str(e)) from e
-        return job.status()
 
-    def _reproduction_job_or_404(job_key: str) -> AuditJob:
-        if re.fullmatch(r"repro-[0-9a-f]{12}", job_key) is None:
-            raise HTTPException(status_code=404, detail="Reproduction job not found.")
-        job = manager.get_job(job_key)
-        if job is None or job.kind != JOB_REPRODUCTION:
-            raise HTTPException(
-                status_code=404,
-                detail="No active or recent reproduction job with that id.",
-            )
-        return job
-
-    def _reproduction_record_or_404(job_key: str) -> dict:
-        if re.fullmatch(r"repro-[0-9a-f]{12}", job_key) is None:
-            raise HTTPException(status_code=404, detail="Reproduction job not found.")
-        record = store.get_reproduction(job_key)
-        if record is None:
-            raise HTTPException(status_code=404, detail="Reproduction job not found.")
-        return record
-
-    def _reproduction_output_or_404(job_key: str) -> str:
-        job = manager.get_job(job_key)
-        if job is not None and job.kind == JOB_REPRODUCTION and job.config is not None:
-            output_dir = job.config.output_dir
-        else:
-            record = _reproduction_record_or_404(job_key)
-            root = os.path.realpath(str(record.get("output_dir") or ""))
-            if not path_is_within(root, settings.reproductions_dir):
-                raise HTTPException(
-                    status_code=404, detail="Reproduction output not found."
-                )
-            output_dir = os.path.join(root, "output")
-        if not os.path.isdir(output_dir):
-            raise HTTPException(
-                status_code=404, detail="The reproduction has no output yet."
-            )
-        return output_dir
-
-    @app.post("/api/reproduction/{job_key}/stop")
-    def stop_reproduction(job_key: str) -> dict:
-        job = _reproduction_job_or_404(job_key)
-        if not job.stop():
-            raise HTTPException(
-                status_code=409, detail="That reproduction is not running."
-            )
-        return job.status()
-
-    @app.get("/api/reproduction/{job_key}/status")
-    def reproduction_status(job_key: str) -> dict:
-        job = manager.get_job(job_key)
-        if job is not None and job.kind == JOB_REPRODUCTION:
-            return job.status()
-        return _reproduction_record_or_404(job_key)
-
-    @app.get("/api/reproduction/{job_key}/events")
-    def reproduction_events(
-        job_key: str,
-        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
-    ) -> StreamingResponse:
-        return _sse_stream(_reproduction_job_or_404(job_key).bus, last_event_id)
-
-    @app.get("/api/reproduction/{job_key}/results")
-    def reproduction_results(job_key: str) -> dict:
-        return _scan_results(_reproduction_output_or_404(job_key))
-
-    @app.get("/api/reproduction/{job_key}/agent-log")
-    def reproduction_agent_log(
-        job_key: str,
-        download: bool = Query(default=False),
-    ):
-        return _agent_log_response(_reproduction_output_or_404(job_key), download)
-
-    @app.get("/api/reproduction/{job_key}/results/file")
-    def reproduction_result_file(
-        job_key: str,
-        path: str = Query(min_length=1, max_length=4096),
-    ) -> PlainTextResponse:
-        return _output_file_response(
-            _reproduction_output_or_404(job_key), path, download=False
-        )
-
-    # ── History (SQLite-backed) ──────────────────────────────────────────
-
-    def _get_history_run(run_id: int) -> dict:
-        run = store.get_run(run_id)
-        if run is None:
-            raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
-        run["stages"] = _run_stage_summary(run)
-        return run
+def _register_history_and_planner_routes(ctx: _AppContext) -> None:
+    app = ctx.app
+    store = ctx.store
+    manager = ctx.manager
 
     @app.get("/api/repos")
     def list_repos() -> dict:
         """Cloned repositories available for selection as audit targets."""
+        repos_dir = ctx.settings.repos_dir
         return {
-            "repos_dir": settings.repos_dir,
+            "repos_dir": repos_dir,
             "repos": [
-                {"name": repo["name"]} for repo in list_cloned_repos(settings.repos_dir)
+                {"name": repo["name"]} for repo in list_cloned_repos(repos_dir)
             ],
         }
 
@@ -1527,10 +1573,11 @@ def create_app(
     @app.get("/api/wikis")
     def list_wikis() -> dict:
         """Local Wiki knowledge bases available for optional audit context."""
+        wikis_dir = ctx.settings.wikis_dir
         return {
-            "wikis_dir": settings.wikis_dir,
+            "wikis_dir": wikis_dir,
             "wikis": [
-                {"name": wiki["name"]} for wiki in list_local_wikis(settings.wikis_dir)
+                {"name": wiki["name"]} for wiki in list_local_wikis(wikis_dir)
             ],
         }
 
@@ -1538,8 +1585,8 @@ def create_app(
     def list_history(
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-        status: RunStatus | None = Query(default=None),
-        run_kind: RunKind | None = Query(default=None),
+        status: RunStatus | None = None,
+        run_kind: RunKind | None = None,
         q: str | None = Query(default=None, max_length=256),
         repository: str | None = Query(
             default=None,
@@ -1552,7 +1599,7 @@ def create_app(
         ),
     ) -> dict:
         target = (
-            _resolve_managed_repository(repository, settings.repos_dir)
+            _resolve_managed_repository(repository, ctx.settings.repos_dir)
             if repository
             else None
         )
@@ -1581,7 +1628,7 @@ def create_app(
 
     @app.get("/api/history/{run_id}")
     def history_run(run_id: int) -> dict:
-        return _get_history_run(run_id)
+        return ctx.get_history_run(run_id)
 
     @app.get("/api/runs/{run_id}/planner")
     def run_planner_state(run_id: int) -> dict:
@@ -1640,7 +1687,7 @@ def create_app(
         limit: int = Query(100, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ) -> dict:
-        run = _get_history_run(run_id)
+        run = ctx.get_history_run(run_id)
         records = list_sandbox_executions(run["output_dir"], run_id=run_id)
         return {
             "executions": records[offset : offset + limit],
@@ -1650,42 +1697,16 @@ def create_app(
             "offset": offset,
         }
 
-    @app.get("/api/reproduction/{job_key}/sandbox-executions")
-    def reproduction_sandbox_executions(job_key: str) -> dict:
-        job = _reproduction_job_or_404(job_key)
-        records = (
-            list_sandbox_executions(job.config.output_dir, job_key=job_key)
-            if job.config
-            else []
-        )
-        return {
-            "executions": records,
-            "total": len(records),
-            "coverage": "recorded-container-launches",
-        }
-
     @app.post("/api/history/{run_id}/resume", status_code=202)
     async def resume_history_run(run_id: int) -> dict:
         # History reads touch SQLite and the filesystem; keep them off the loop.
-        await asyncio.to_thread(_get_history_run, run_id)
-        await require_sandbox_environment(
+        await asyncio.to_thread(ctx.get_history_run, run_id)
+        settings = ctx.settings
+        await ctx.require_sandbox_environment(
             settings.backend, settings.sandbox_mode, settings.sandbox_runtime
         )
-        provider = settings.provider()
         try:
-            job = await manager.resume_cancelled(
-                run_id,
-                repos_dir=settings.repos_dir,
-                results_dir=settings.results_dir,
-                wikis_dir=settings.wikis_dir,
-                backend=settings.backend,  # type: ignore[arg-type]
-                provider_mode=provider.mode,
-                provider_base_url=provider.base_url or None,
-                provider_api_key=provider.api_key or None,
-                model=provider.model if provider.mode == "custom" else None,
-                sandbox_mode=settings.sandbox_mode,
-                sandbox_runtime=settings.sandbox_runtime,
-            )
+            job = await manager.resume_cancelled(run_id, **ctx.resume_kwargs())
         except JobValidationError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except JobConflictError as e:
@@ -1704,7 +1725,7 @@ def create_app(
     @app.get("/api/history/{run_id}/results")
     def history_run_results(run_id: int) -> dict:
         """Artifact file listing for a recorded run (History detail page)."""
-        run = _get_history_run(run_id)
+        run = ctx.get_history_run(run_id)
         return _scan_results(run["output_dir"])
 
     @app.get("/api/history/{run_id}/agent-log")
@@ -1713,7 +1734,7 @@ def create_app(
         download: bool = Query(default=False),
     ):
         """Latest agent log of a run; works for both live and finished runs."""
-        return _agent_log_response(_get_history_run(run_id)["output_dir"], download)
+        return _agent_log_response(ctx.get_history_run(run_id)["output_dir"], download)
 
     @app.get("/api/history/{run_id}/trajectory")
     def history_run_trajectory(run_id: int) -> dict:
@@ -1724,71 +1745,8 @@ def create_app(
         hundreds of subagents does not return megabytes of JSON here. The full
         child documents are served by ``/api/history/{run_id}/file``.
         """
-        run = _get_history_run(run_id)
-        base = Path(run["output_dir"]) / "trajectories"
-        if not base.is_dir():
-            return {"root": None, "children": [], "blobs": []}
-
-        root: dict | None = None
-        root_path = base / "trajectory.json"
-        try:
-            root_size = root_path.stat().st_size if root_path.is_file() else None
-        except OSError:
-            root_size = None
-        if root_size is not None and root_size <= _TRAJECTORY_FILE_LIMIT:
-            try:
-                loaded = json.loads(root_path.read_text(encoding="utf-8"))
-                root = loaded if isinstance(loaded, dict) else None
-            except (OSError, ValueError):
-                root = None
-
-        children: list[dict] = []
-        for path in sorted(base.rglob("*.json")):
-            if path == root_path or not path.is_file():
-                continue
-            relative = path.relative_to(base).as_posix()
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            entry: dict = {
-                "path": relative,
-                "bytes": size,
-                # ``write`` renames ATIF-invalid documents; keep them visible
-                # for diagnosis but never let a consumer mistake them for a
-                # valid trajectory.
-                "valid": not path.name.endswith(".invalid.json"),
-            }
-            if size <= _TRAJECTORY_FILE_LIMIT:
-                try:
-                    document = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    document = None
-                if isinstance(document, dict):
-                    steps = document.get("steps")
-                    entry["steps"] = len(steps) if isinstance(steps, list) else 0
-                    agent = document.get("agent")
-                    if isinstance(agent, dict):
-                        entry["agent"] = agent.get("name")
-                        entry["model_name"] = agent.get("model_name")
-                    entry["trajectory_id"] = document.get("trajectory_id")
-            children.append(entry)
-            if len(children) >= _TRAJECTORY_MAX_CHILDREN:
-                break
-
-        # Blobs are content-addressed next to the document that spilled them,
-        # so they can live under a child directory as well as at the root.
-        blobs: list[dict] = []
-        for path in sorted(base.rglob("blobs/*")):
-            if not path.is_file():
-                continue
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            blobs.append({"path": path.relative_to(base).as_posix(), "bytes": size})
-
-        return {"root": root, "children": children, "blobs": blobs}
+        run = ctx.get_history_run(run_id)
+        return _collect_trajectory_index(run["output_dir"])
 
     @app.get("/api/history/{run_id}/file")
     def history_run_file(
@@ -1797,12 +1755,12 @@ def create_app(
         download: bool = Query(default=False),
     ):
         return _output_file_response(
-            _get_history_run(run_id)["output_dir"], path, download
+            ctx.get_history_run(run_id)["output_dir"], path, download
         )
 
     @app.post("/api/history/import", status_code=201)
     def import_history(request: ImportRequest) -> dict:
-        path = _resolve_managed_import_path(request.output_dir, settings.results_dir)
+        path = _resolve_managed_import_path(request.output_dir, ctx.settings.results_dir)
         try:
             if _looks_like_output_dir(path):
                 run_ids = [store.import_output_dir(path)]
@@ -1813,7 +1771,10 @@ def create_app(
         runs = [run for run in (store.get_run(i) for i in run_ids) if run is not None]
         return {"imported": len(runs), "runs": runs}
 
-    # ── Database-backed Disclosure catalogue ────────────────────────────
+
+def _register_disclosure_routes(ctx: _AppContext) -> None:
+    app = ctx.app
+    store = ctx.store
 
     @app.post("/api/disclosures/from-history", status_code=201)
     def create_disclosure_from_history(
@@ -1829,7 +1790,7 @@ def create_app(
 
     @app.get("/api/disclosures")
     def list_disclosures(
-        status: DisclosureStatus | None = Query(default=None),
+        status: DisclosureStatus | None = None,
         project: str | None = Query(
             default=None,
             min_length=1,
@@ -1862,7 +1823,9 @@ def create_app(
                 status_code=404, detail="Disclosure artifact not found."
             )
         path = resolved["path"]
-        if not path_is_within(path, settings.results_dir) or not os.path.isfile(path):
+        if not path_is_within(path, ctx.settings.results_dir) or not os.path.isfile(
+            path
+        ):
             raise HTTPException(
                 status_code=404, detail="Disclosure artifact not found."
             )
@@ -1954,6 +1917,103 @@ def create_app(
             None,
         )
         return {"entry": entry}
+
+
+def create_app(
+    db_path: str | None = None,
+    *,
+    web_settings: WebSettings | None = None,
+    config_path: str = DEFAULT_SETTINGS_PATH,
+) -> FastAPI:
+    settings = web_settings or load_web_settings(config_path)
+    store = AuditStore(
+        db_path or DEFAULT_DB_PATH,
+        managed_results_dir=settings.results_dir,
+    )
+    settings = _apply_provider_settings(settings, store)
+    manager = AuditJobManager(
+        store=store, max_concurrent_jobs=settings.max_concurrent_jobs
+    )
+
+    async def purge_disclosure_trash() -> None:
+        while True:
+            await asyncio.sleep(3600)
+            try:
+                purged = await asyncio.to_thread(store.purge_expired_disclosures)
+                if purged:
+                    logger.info(
+                        "Permanently removed %d expired Disclosure records and "
+                        "linked Stage 5/6 artifacts.",
+                        purged,
+                    )
+            except Exception:
+                logger.exception("Failed to purge expired Disclosure trash records.")
+
+    async def _resume_interrupted_runs(run_ids: list[int]) -> None:
+        auto_resume = os.environ.get(
+            "CODE_AUDITOR_AUTO_RESUME_INTERRUPTED", "1"
+        ).strip().lower() not in {"0", "false", "no", "off"}
+        if not auto_resume:
+            return
+        resume_kwargs = ctx.resume_kwargs()
+        for run_id in run_ids:
+            try:
+                await manager.resume_cancelled(run_id, **resume_kwargs)
+                logger.info("Automatically resumed interrupted audit run #%d.", run_id)
+            except Exception:
+                logger.exception(
+                    "Could not automatically resume interrupted audit run #%d.",
+                    run_id,
+                )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        interrupted_run_ids = manager.recover_interrupted_runs()
+        await _resume_interrupted_runs(interrupted_run_ids)
+        purge_task = asyncio.create_task(purge_disclosure_trash())
+        try:
+            yield
+        finally:
+            await manager.shutdown()
+            purge_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await purge_task
+
+    app = FastAPI(title="CodeAuditor", lifespan=lifespan)
+    app.state.store = store
+    app.state.web_settings = settings
+    app.state.manager = manager
+    app.state.terminal_token = secrets.token_urlsafe(32)
+    app.state.local_directory_selections = {}
+    app.state.active_terminals = 0
+    # One process-wide log handler routes records to the owning job's bus.
+    install_web_log_handler(manager.bus_for_job)
+
+    ctx = _AppContext(app=app, store=store, manager=manager)
+
+    @app.middleware("http")
+    async def require_web_asset_revalidation(request, call_next):
+        """Prevent an old app.js from being paired with a newer index page."""
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/":
+            response.headers["Cache-Control"] = "no-store"
+        elif path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        elif (
+            path in _NO_STORE_STATIC_PATHS
+            or any(pattern.fullmatch(path) for pattern in _NO_STORE_API_PATTERNS)
+            or (path.startswith("/api/") and path.endswith("/sandbox-executions"))
+        ):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    _register_config_and_settings_routes(ctx)
+    _register_audit_and_job_routes(ctx)
+    _register_reproduction_routes(ctx)
+    _register_cve_and_terminal_routes(ctx)
+    _register_history_and_planner_routes(ctx)
+    _register_disclosure_routes(ctx)
 
     return app
 

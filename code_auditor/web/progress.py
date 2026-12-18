@@ -16,7 +16,7 @@ import logging
 import time
 from collections import deque
 from contextvars import ContextVar
-from typing import Callable
+from collections.abc import Callable
 
 from ..stage_state import StageStatus
 
@@ -181,7 +181,7 @@ class WebLogHandler(logging.Handler):
 
     _FORMATTER = logging.Formatter()
 
-    def __init__(self, bus_for_job: Callable[[str], "EventBus | None"]) -> None:
+    def __init__(self, bus_for_job: Callable[[str], EventBus | None]) -> None:
         super().__init__()
         self.bus_for_job = bus_for_job
 
@@ -216,7 +216,7 @@ class WebLogHandler(logging.Handler):
 
 
 def install_web_log_handler(
-    bus_for_job: Callable[[str], "EventBus | None"],
+    bus_for_job: Callable[[str], EventBus | None],
 ) -> WebLogHandler:
     """Attach the routing handler to the ``code_auditor`` logger once."""
     root = logging.getLogger("code_auditor")

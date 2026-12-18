@@ -187,17 +187,13 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         for task in done:
-            try:
+            with contextlib.suppress(WebSocketDisconnect):
                 task.result()
-            except WebSocketDisconnect:
-                pass
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        try:
+        with contextlib.suppress(Exception):
             await websocket.send_json({"type": "error", "detail": str(exc)})
-        except Exception:
-            pass
     finally:
         # Cancellation can land here with the bridge tasks still pending; stop
         # them before the PTY descriptors are closed or the shell is signalled,
@@ -212,24 +208,16 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
         pending_writes.clear()
         if slave_fd >= 0:
             os.close(slave_fd)
-        try:
+        with contextlib.suppress(OSError):
             os.close(master_fd)
-        except OSError:
-            pass
         if process is not None and process.returncode is None:
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGHUP)
-            except ProcessLookupError:
-                pass
             try:
                 await asyncio.wait_for(process.wait(), timeout=1.0)
             except TimeoutError:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
                 await process.wait()
-        try:
+        with contextlib.suppress(Exception):
             await websocket.close()
-        except Exception:
-            pass

@@ -10,5 +10,5 @@ if _IS_WINDOWS:
 else:
     from .terminal_posix import serve_poc_terminal
 
-__all__ = ["serve_poc_terminal", "_IS_WINDOWS"]
+__all__ = ["_IS_WINDOWS", "serve_poc_terminal"]
 

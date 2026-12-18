@@ -18,7 +18,7 @@ from ...process_supervisor import ProcessJob
 def _terminal_shell() -> str:
     # cmd.exe accepts the CR/LF command stream emitted by the xterm client
     # without PowerShell's interactive line editor repainting partial input.
-    return os.environ.get("ComSpec") or shutil.which("cmd.exe") or "cmd.exe"
+    return os.environ.get("COMSPEC") or shutil.which("cmd.exe") or "cmd.exe"
 
 
 def _clamp_cols_rows(cols: Any, rows: Any) -> tuple[int, int] | None:
@@ -60,6 +60,7 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
         The queue cap mirrors the POSIX bridge: a paste or scrollback flood
         must never block the event loop or stall concurrent SSE streams.
         """
+        assert proc is not None
         while True:
             try:
                 data = await asyncio.to_thread(proc.read, 65536)
@@ -89,6 +90,7 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
             await websocket.send_bytes(data)
 
     async def receive_input() -> None:
+        assert proc is not None
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
@@ -148,19 +150,15 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         for task in done:
-            try:
+            with contextlib.suppress(WebSocketDisconnect):
                 task.result()
-            except WebSocketDisconnect:
-                pass
     except WebSocketDisconnect:
         pass
     except Exception:
-        try:
+        with contextlib.suppress(Exception):
             await websocket.send_json(
                 {"type": "error", "detail": "Terminal session failed."}
             )
-        except Exception:
-            pass
     finally:
         # Closing ConPTY first unblocks a read running in a worker thread before
         # the asyncio bridge tasks are cancelled and awaited.
@@ -184,7 +182,5 @@ async def serve_poc_terminal(websocket: WebSocket, candidate: dict) -> None:
         with contextlib.suppress(Exception):
             if proc is not None:
                 proc.close()
-        try:
+        with contextlib.suppress(Exception):
             await websocket.close()
-        except Exception:
-            pass

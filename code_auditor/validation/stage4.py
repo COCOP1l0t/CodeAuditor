@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import json
-
 from ..config import ValidationIssue
 from ..contracts import STAGE4_DATA_FLOW_TRACE_FIELDS, STAGE4_REQUIRED_FIELDS
-from .common import read_file_or_issues
+from .common import load_json_or_issues
 
 
 def _is_blank(value: object) -> bool:
@@ -18,32 +16,14 @@ def _is_blank(value: object) -> bool:
 
 
 def validate_stage4_file(file_path: str) -> list[ValidationIssue]:
-    content, issues = read_file_or_issues(file_path)
-    if issues:
+    data, issues = load_json_or_issues(
+        file_path,
+        empty_expected="A JSON object with evaluated finding details.",
+        empty_fix="Write the evaluated finding as a JSON object.",
+        invalid_json_fix="Fix the JSON syntax error (trailing commas, missing quotes, etc.).",
+    )
+    if issues or data is None:
         return issues
-
-    if not content.strip():
-        return [ValidationIssue(
-            description="Output file is empty.",
-            expected="A JSON object with evaluated finding details.",
-            fix="Write the evaluated finding as a JSON object.",
-        )]
-
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError as e:
-        return [ValidationIssue(
-            description=f"Invalid JSON: {e}",
-            expected="Valid JSON.",
-            fix="Fix the JSON syntax error (trailing commas, missing quotes, etc.).",
-        )]
-
-    if not isinstance(data, dict):
-        return [ValidationIssue(
-            description="Output file root must be a JSON object.",
-            expected="A JSON object with evaluated finding details.",
-            fix="Rewrite the file as a single JSON object.",
-        )]
 
     validation_issues: list[ValidationIssue] = []
 
@@ -65,13 +45,15 @@ def validate_stage4_file(file_path: str) -> list[ValidationIssue]:
 
     trace = data.get("data_flow_trace")
     if isinstance(trace, dict):
-        for subkey in STAGE4_DATA_FLOW_TRACE_FIELDS:
-            if subkey not in trace:
-                validation_issues.append(ValidationIssue(
-                    description=f'"data_flow_trace" is missing required key: "{subkey}".',
-                    expected=f'"data_flow_trace" must contain "{subkey}".',
-                    fix=f'Add "{subkey}" to the "data_flow_trace" object.',
-                ))
+        validation_issues.extend(
+            ValidationIssue(
+                description=f'"data_flow_trace" is missing required key: "{subkey}".',
+                expected=f'"data_flow_trace" must contain "{subkey}".',
+                fix=f'Add "{subkey}" to the "data_flow_trace" object.',
+            )
+            for subkey in STAGE4_DATA_FLOW_TRACE_FIELDS
+            if subkey not in trace
+        )
         chain = trace.get("propagation_chain")
         if chain is not None and not isinstance(chain, list):
             validation_issues.append(ValidationIssue(

@@ -1,49 +1,30 @@
 from __future__ import annotations
 
-import json
-
 from ..config import ValidationIssue
 from ..contracts import STAGE3_REQUIRED_FIELDS, STAGE3_SEVERITIES
-from .common import read_file_or_issues
+from .common import load_json_or_issues
 
 
 def validate_stage3_file(file_path: str) -> list[ValidationIssue]:
-    content, issues = read_file_or_issues(file_path)
-    if issues:
+    data, issues = load_json_or_issues(
+        file_path,
+        empty_description="Bug finding file is empty.",
+        empty_expected="A JSON object with finding details.",
+        empty_fix="Write the finding as JSON, or delete the file if no bugs were found.",
+        wrong_type_description="Finding file root must be a JSON object.",
+    )
+    if issues or data is None:
         return issues
 
-    if not content.strip():
-        return [ValidationIssue(
-            description="Bug finding file is empty.",
-            expected="A JSON object with finding details.",
-            fix="Write the finding as JSON, or delete the file if no bugs were found.",
-        )]
-
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError as e:
-        return [ValidationIssue(
-            description=f"Invalid JSON: {e}",
-            expected="Valid JSON.",
-            fix="Fix the JSON syntax error.",
-        )]
-
-    if not isinstance(data, dict):
-        return [ValidationIssue(
-            description="Finding file root must be a JSON object.",
-            expected="A JSON object with finding details.",
-            fix="Rewrite the file as a single JSON object.",
-        )]
-
-    validation_issues: list[ValidationIssue] = []
-
-    for key in STAGE3_REQUIRED_FIELDS:
-        if key not in data or not data[key]:
-            validation_issues.append(ValidationIssue(
-                description=f'Missing required key: "{key}".',
-                expected=f'A non-empty "{key}" field.',
-                fix=f'Add "{key}" to the JSON object.',
-            ))
+    validation_issues: list[ValidationIssue] = [
+        ValidationIssue(
+            description=f'Missing required key: "{key}".',
+            expected=f'A non-empty "{key}" field.',
+            fix=f'Add "{key}" to the JSON object.',
+        )
+        for key in STAGE3_REQUIRED_FIELDS
+        if key not in data or not data[key]
+    ]
 
     severity = data.get("preliminary_severity", "")
     if (

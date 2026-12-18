@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import json
 import re
 
 from ..config import ValidationIssue
-from .common import read_file_or_issues
+from .common import load_json_or_issues, read_file_or_issues
 
 # Headings Stage 2 parses out of the two auditing directives; a directive that
 # lost them silently degrades the focus/criteria injected into Stages 2-4.
@@ -71,32 +70,14 @@ def validate_stage1_outputs(
 
 
 def validate_stage1_file(file_path: str) -> list[ValidationIssue]:
-    content, issues = read_file_or_issues(file_path)
-    if issues:
+    data, issues = load_json_or_issues(
+        file_path,
+        empty_expected="A JSON research record with project metadata and security findings.",
+        empty_fix="Write the Stage 1 research record as JSON to this file.",
+        invalid_json_fix="Fix the JSON syntax error (trailing commas, missing quotes, etc.).",
+    )
+    if issues or data is None:
         return issues
-
-    if not content.strip():
-        return [ValidationIssue(
-            description="Output file is empty.",
-            expected="A JSON research record with project metadata and security findings.",
-            fix="Write the Stage 1 research record as JSON to this file.",
-        )]
-
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError as e:
-        return [ValidationIssue(
-            description=f"Invalid JSON: {e}",
-            expected="Valid JSON.",
-            fix="Fix the JSON syntax error (trailing commas, missing quotes, etc.).",
-        )]
-
-    if not isinstance(data, dict):
-        return [ValidationIssue(
-            description="Output file root must be a JSON object.",
-            expected="A JSON research record with project metadata and security findings.",
-            fix="Rewrite the file as a single JSON object.",
-        )]
 
     validation_issues: list[ValidationIssue] = []
 

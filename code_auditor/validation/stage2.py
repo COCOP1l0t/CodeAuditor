@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
 import os
 import re
 
 from ..config import ValidationIssue
-from .common import read_file_or_issues
+from .common import load_json_or_issues
 
 _PLACEHOLDERS = {"none", "n/a", "...", "tbd", ""}
 
@@ -42,11 +41,14 @@ def validate_stage2_dir(result_dir: str, max_aus: int = DEFAULT_MAX_ANALYSIS_UNI
     )
 
     if not au_files:
-        return issues + [ValidationIssue(
-            description="No AU-*.json files found in result directory.",
-            expected="At least one AU-{N}.json file.",
-            fix="Write analysis unit files as AU-1.json, AU-2.json, etc.",
-        )]
+        return [
+            *issues,
+            ValidationIssue(
+                description="No AU-*.json files found in result directory.",
+                expected="At least one AU-{N}.json file.",
+                fix="Write analysis unit files as AU-1.json, AU-2.json, etc.",
+            ),
+        ]
 
     # Check sequential IDs
     for expected_num, name in enumerate(au_files, start=1):
@@ -81,34 +83,19 @@ def validate_stage2_dir(result_dir: str, max_aus: int = DEFAULT_MAX_ANALYSIS_UNI
 def validate_stage2_au_file(file_path: str) -> list[ValidationIssue]:
     """Validate a single AU-*.json file."""
     name = os.path.basename(file_path)
-    issues: list[ValidationIssue] = []
-
-    content, read_issues = read_file_or_issues(file_path)
-    if read_issues:
+    data, read_issues = load_json_or_issues(
+        file_path,
+        empty_description=f"{name}: file is empty.",
+        empty_expected="A JSON object with description, files, and focus fields.",
+        empty_fix="Write the analysis unit definition as JSON.",
+        invalid_json_prefix=f"{name}: invalid JSON: ",
+        wrong_type_description=f"{name}: root element is not a JSON object.",
+        wrong_type_fix="Rewrite the analysis unit as a single JSON object.",
+    )
+    if read_issues or data is None:
         return read_issues
 
-    if not content.strip():
-        return [ValidationIssue(
-            description=f"{name}: file is empty.",
-            expected="A JSON object with description, files, and focus fields.",
-            fix="Write the analysis unit definition as JSON.",
-        )]
-
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError as e:
-        return [ValidationIssue(
-            description=f"{name}: invalid JSON: {e}",
-            expected="Valid JSON.",
-            fix="Fix the JSON syntax error.",
-        )]
-
-    if not isinstance(data, dict):
-        return [ValidationIssue(
-            description=f"{name}: root element is not a JSON object.",
-            expected="A JSON object with description, files, and focus fields.",
-            fix="Rewrite the analysis unit as a single JSON object.",
-        )]
+    issues: list[ValidationIssue] = []
 
     if _is_blank(data.get("description")):
         issues.append(ValidationIssue(
@@ -134,34 +121,20 @@ def validate_stage2_au_file(file_path: str) -> list[ValidationIssue]:
 
 def validate_triage_file(file_path: str, max_aus: int = DEFAULT_MAX_ANALYSIS_UNITS) -> list[ValidationIssue]:
     """Validate the triage.json manifest."""
-    issues: list[ValidationIssue] = []
-
-    content, read_issues = read_file_or_issues(file_path)
-    if read_issues:
+    data, read_issues = load_json_or_issues(
+        file_path,
+        expected_type=list,
+        empty_description="triage.json is empty.",
+        empty_expected="A JSON array of triage entries.",
+        empty_fix="Write the triage manifest as a JSON array.",
+        invalid_json_prefix="triage.json: invalid JSON: ",
+        wrong_type_description="triage.json: root element is not an array.",
+        wrong_type_fix="Wrap the triage entries in a JSON array.",
+    )
+    if read_issues or data is None:
         return read_issues
 
-    if not content.strip():
-        return [ValidationIssue(
-            description="triage.json is empty.",
-            expected="A JSON array of triage entries.",
-            fix="Write the triage manifest as a JSON array.",
-        )]
-
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError as e:
-        return [ValidationIssue(
-            description=f"triage.json: invalid JSON: {e}",
-            expected="Valid JSON.",
-            fix="Fix the JSON syntax error.",
-        )]
-
-    if not isinstance(data, list):
-        return [ValidationIssue(
-            description="triage.json: root element is not an array.",
-            expected="A JSON array of triage entries.",
-            fix="Wrap the triage entries in a JSON array.",
-        )]
+    issues: list[ValidationIssue] = []
 
     if len(data) == 0:
         issues.append(ValidationIssue(
@@ -180,13 +153,15 @@ def validate_triage_file(file_path: str, max_aus: int = DEFAULT_MAX_ANALYSIS_UNI
             ))
             continue
 
-        for field in ("area", "rationale"):
-            if _is_blank(entry.get(field)):
-                issues.append(ValidationIssue(
-                    description=f'triage.json[{i}]: missing or blank "{field}".',
-                    expected=f'A non-empty "{field}" field.',
-                    fix=f'Add a "{field}" field to entry {i}.',
-                ))
+        issues.extend(
+            ValidationIssue(
+                description=f'triage.json[{i}]: missing or blank "{field}".',
+                expected=f'A non-empty "{field}" field.',
+                fix=f'Add a "{field}" field to entry {i}.',
+            )
+            for field in ("area", "rationale")
+            if _is_blank(entry.get(field))
+        )
 
         if _is_blank(entry.get("files")):
             issues.append(ValidationIssue(

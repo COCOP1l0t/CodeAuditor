@@ -186,24 +186,27 @@ def validate_stage6_disclosure(disclosure_dir: str) -> list[ValidationIssue]:
                     return issues
                 prefix = PurePosixPath(reports[0].filename).parent
                 for member in members:
-                    path = PurePosixPath(member.filename)
+                    member_path = PurePosixPath(member.filename)
                     if (
-                        path.is_absolute()
-                        or ".." in path.parts
+                        member_path.is_absolute()
+                        or ".." in member_path.parts
                         or chr(92) in member.filename
                     ):
                         issue(f"Unsafe disclosure archive member: {member.filename}")
                         continue
                     if member.is_dir():
                         continue
-                    if path.name == "email.txt":
+                    if member_path.name == "email.txt":
                         issue("email.txt belongs outside the disclosure archive")
-                    if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+                    if "__pycache__" in member_path.parts or member_path.suffix in {
+                        ".pyc",
+                        ".pyo",
+                    }:
                         issue(
                             f"Generated cache file in disclosure archive: {member.filename}"
                         )
                     try:
-                        relative = path.relative_to(prefix)
+                        relative = member_path.relative_to(prefix)
                     except ValueError:
                         issue(
                             f"Archive member is outside the report directory: {member.filename}"
@@ -215,7 +218,7 @@ def validate_stage6_disclosure(disclosure_dir: str) -> list[ValidationIssue]:
                             issue(f"Oversized archive symlink: {member.filename}")
                             continue
                         target = archive.read(member).decode("utf-8")
-                        resolved = posixpath.normpath(str(path.parent / target))
+                        resolved = posixpath.normpath(str(member_path.parent / target))
                         if (
                             target.startswith("/")
                             or chr(92) in target

@@ -356,10 +356,13 @@ function sandboxKindFromSettings(settings) {
 
 function selectedSandboxKind() {
   const checked = document.querySelector('input[name="sandbox-kind"]:checked');
-  return checked ? checked.value : "docker";
+  return checked ? checked.value : "docker-default";
 }
 
 function sandboxRuntimeForKind(kind) {
+  if (kind === "local-worktree") {
+    return agentSettings?.sandbox_runtime || "docker-default";
+  }
   return kind;
 }
 
@@ -414,8 +417,8 @@ async function loadSandboxCapability(backend) {
       `/api/sandbox/capability?backend=${encodeURIComponent(backend)}&runtime=${encodeURIComponent(runtime)}`,
       { cache: "no-store" }
     );
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(errorDetail(data.detail, `HTTP ${res.status}`));
     if (request !== sandboxCapabilityRequest) return;
     const runtimes = data.runtimes || {};
     for (const runtimeName of ["docker-default", "runc", "runsc"]) {
@@ -860,13 +863,17 @@ $("btn-new-audit").addEventListener("click", async () => {
 });
 $("btn-new-audit-cancel").addEventListener("click", () => newAuditDialog.close());
 
+let repoRunsRequestSeq = 0;
+
 async function loadRepoRuns(repository) {
   const box = $("repo-runs");
+  const requestId = ++repoRunsRequestSeq;
   try {
     const res = await fetch(
       `/api/history?limit=5&repository=${encodeURIComponent(repository)}`
     );
     const data = await res.json();
+    if (requestId !== repoRunsRequestSeq) return;
     const runs = data.runs || [];
     if (runs.length === 0) {
       box.innerHTML = `<span class="dim">No previous audits recorded for this repository.</span>`;
@@ -1697,11 +1704,13 @@ function appendLogToPane(pane, message) {
 }
 
 async function pollActiveAgentLog() {
-  if (liveDetailRunId === null) return false;
+  const requestedRunId = liveDetailRunId;
+  if (requestedRunId === null) return false;
   if (Date.now() - lastAgentEventAt < 15000) return false;
-  const res = await fetch(`/api/history/${liveDetailRunId}/agent-log`);
+  const res = await fetch(`/api/history/${requestedRunId}/agent-log`);
   if (!res.ok) return false;
   const text = await res.text();
+  if (liveDetailRunId !== requestedRunId) return false;
   const path = res.headers.get("X-CodeAuditor-Log-Path") || "agent.log";
   const knownPath = activeAgentLogOffsets.has(path);
   const previousLength = knownPath
@@ -2224,7 +2233,7 @@ function renderTrajectoryTimeline(document) {
       return `
         <div class="trajectory-time-row">
           <span class="trajectory-time-label" title="${escapeHtml(trajectoryStepLabel(step))}">
-            #${step.step_id || index + 1} ${escapeHtml(step.source || "agent")}
+            #${escapeHtml(String(step.step_id || index + 1))} ${escapeHtml(step.source || "agent")}
           </span>
           <span class="trajectory-time-track">
             <button type="button" class="trajectory-time-span source-${kind} ${Array.isArray(step.tool_calls) && step.tool_calls.length ? "has-tools" : ""} ${trajectoryView.selectedStepId === step.step_id ? "is-selected" : ""}"
@@ -2265,7 +2274,7 @@ function renderTrajectoryLedger(document) {
       <span class="trajectory-kind trajectory-kind-${kind}">${escapeHtml(kind)}</span>
       <span class="trajectory-row-main">
         <span class="trajectory-row-title">${escapeHtml(trajectoryStepLabel(step))}</span>
-        <span class="trajectory-row-preview">${escapeHtml(trajectoryPreview(step.message || tools.map((call) => call.arguments) || results.map((result) => result.content)))}</span>
+        <span class="trajectory-row-preview">${escapeHtml(trajectoryPreview(step.message || (tools.length ? tools.map((call) => call.arguments) : results.map((result) => result.content))))}</span>
       </span>
       <span class="trajectory-row-meta">${duration ? `${duration}ms` : ""}${duration && tokenCount ? " · " : ""}${tokenCount ? `${tokenCount} tok` : ""}</span>`;
     ledger.appendChild(row);
@@ -2338,19 +2347,27 @@ async function loadTrajectoryDocument(path) {
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const document = JSON.parse(await res.text());
-  trajectoryView.cache.set(key, document);
+  if (trajectoryView.runId === runId) {
+    trajectoryView.cache.set(key, document);
+  }
   return document;
 }
 
 async function showTrajectoryDocument(path) {
+  const expectedRunId = trajectoryView.runId;
   trajectoryView.documentPath = path;
   trajectoryView.selectedStepId = null;
-  trajectoryView.document = await loadTrajectoryDocument(path);
+  const doc = await loadTrajectoryDocument(path);
+  if (trajectoryView.runId !== expectedRunId || trajectoryView.documentPath !== path) return;
+  trajectoryView.document = doc;
   renderTrajectoryDocument();
 }
 
+let trajectoryLoadSeq = 0;
+
 async function loadTrajectoryVisualization(runId) {
   const panel = $("trajectory-visualizer-panel");
+  const requestId = ++trajectoryLoadSeq;
   trajectoryView.runId = String(runId);
   trajectoryView.index = null;
   trajectoryView.document = null;
@@ -2362,6 +2379,7 @@ async function loadTrajectoryVisualization(runId) {
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const index = await res.json();
+    if (requestId !== trajectoryLoadSeq) return;
     const children = Array.isArray(index.children) ? index.children : [];
     if (!index.root && !children.length) {
       panel.hidden = true;
@@ -2384,9 +2402,12 @@ async function loadTrajectoryVisualization(runId) {
     }
     select.value = first;
     await showTrajectoryDocument(first);
+    if (requestId !== trajectoryLoadSeq) return;
     panel.hidden = false;
   } catch {
-    panel.hidden = true;
+    if (requestId === trajectoryLoadSeq) {
+      panel.hidden = true;
+    }
   }
 }
 
@@ -2523,7 +2544,6 @@ async function viewReproductionFile(path) {
 }
 
 // ── History view ────────────────────────────────────────────────────────────
-const SEVERITIES = ["critical", "high", "medium", "low"];
 
 function baseName(path) {
   if (!path) return "—";
@@ -2545,7 +2565,7 @@ function runKind(run) {
 }
 
 function runKindLabel(run) {
-  return "Audit";
+  return runKind(run) === "maintenance" ? "Maintenance" : "Audit";
 }
 
 function fmtTime(ts) {
@@ -2807,7 +2827,6 @@ async function loadHistory() {
   const tbody = document.querySelector("#history-table tbody");
   const tableShell = document.querySelector(".history-table-shell");
   tableShell.setAttribute("aria-busy", "true");
-  setResumeMessage("");
   try {
     const filters = historyFilterValues();
     const params = new URLSearchParams({
@@ -2817,8 +2836,8 @@ async function loadHistory() {
     if (filters.query) params.set("q", filters.query);
     if (filters.status) params.set("status", filters.status);
     const res = await fetch(`/api/history?${params}`, { cache: "no-store" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(errorDetail(data.detail, `HTTP ${res.status}`));
 
     historyServerFiltering = data.capabilities?.server_filtering === true;
     let runs = data.runs || [];
@@ -3052,16 +3071,32 @@ const DETAIL_RELOAD_MIN_INTERVAL_MS = 400;
 let detailLoadRunId = null;
 let detailLoadInFlight = false;
 let detailReloadTimer = null;
+let detailReloadPendingRunId = null;
+let detailLoadSeq = 0;
 const detailLoadCompletedAt = new Map();
+
+function cancelScheduledRunDetailReload() {
+  if (detailReloadTimer !== null) {
+    window.clearTimeout(detailReloadTimer);
+    detailReloadTimer = null;
+  }
+  detailReloadPendingRunId = null;
+}
 
 function scheduleRunDetailReload(runId) {
   const numericId = String(runId);
-  if (detailReloadTimer !== null) return;
+  detailReloadPendingRunId = numericId;
+  if (detailReloadTimer !== null) {
+    window.clearTimeout(detailReloadTimer);
+    detailReloadTimer = null;
+  }
   const last = detailLoadCompletedAt.get(numericId) || 0;
   const wait = Math.max(0, DETAIL_RELOAD_MIN_INTERVAL_MS - (Date.now() - last));
   detailReloadTimer = window.setTimeout(() => {
     detailReloadTimer = null;
-    void loadRunDetail(numericId);
+    const targetId = detailReloadPendingRunId || numericId;
+    detailReloadPendingRunId = null;
+    void loadRunDetail(targetId);
   }, wait);
 }
 
@@ -3075,15 +3110,16 @@ async function loadRunDetail(runId) {
   }
   detailLoadInFlight = true;
   detailLoadRunId = requested;
+  const loadSeq = ++detailLoadSeq;
   try {
-    await reloadRunDetail(runId);
+    await reloadRunDetail(runId, loadSeq);
   } finally {
     detailLoadInFlight = false;
     detailLoadCompletedAt.set(requested, Date.now());
   }
 }
 
-async function reloadRunDetail(runId) {
+async function reloadRunDetail(runId, loadSeq = ++detailLoadSeq) {
   stopAuditProcessTree();
   $("trajectory-visualizer-panel").hidden = true;
   const plannerPanel = $("planner-panel");
@@ -3101,11 +3137,13 @@ async function reloadRunDetail(runId) {
     const res = await fetch(`/api/history/${runId}`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || `HTTP ${res.status}`);
+      throw new Error(errorDetail(err.detail, `HTTP ${res.status}`));
     }
     run = await res.json();
+    if (loadSeq !== detailLoadSeq || $("view-run-detail").hidden) return;
     durationKnownByRun.set(String(run.id), run.duration_known);
   } catch (e) {
+    if (loadSeq !== detailLoadSeq || $("view-run-detail").hidden) return;
     $("run-detail-title").textContent = `Run #${runId}`;
     $("run-meta").innerHTML = `<span class="error">Failed to load: ${escapeHtml(String(e))}</span>`;
     return;
@@ -3121,6 +3159,7 @@ async function reloadRunDetail(runId) {
   } catch {
     status = null;
   }
+  if (loadSeq !== detailLoadSeq || $("view-run-detail").hidden) return;
   if (status) {
     status.duration_known ??= run.duration_known;
     applyJobStatus(status);
@@ -3160,6 +3199,7 @@ async function reloadRunDetail(runId) {
     connectDetailEvents(run.id);
   } else {
     await loadRunResults(run);
+    if (loadSeq !== detailLoadSeq || $("view-run-detail").hidden) return;
   }
 
   $("run-detail-title").textContent = `Run #${run.id} — ${repoDisplay(run)}`;
@@ -5161,7 +5201,10 @@ function collectCveReferences() {
   return references;
 }
 
+let cveDialogRequestSeq = 0;
+
 async function openCveDialog(cve = null) {
+  const requestId = ++cveDialogRequestSeq;
   cveDialogMode = cve ? "edit" : "import";
   cveEditingId = cve?.cve_id || "";
   const message = $("cve-import-message");
@@ -5188,7 +5231,9 @@ async function openCveDialog(cve = null) {
     const res = await fetch("/api/cves/candidates");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (requestId !== cveDialogRequestSeq) return;
     cveImportCandidates = data.entries || [];
+    select.innerHTML = "";
     for (const entry of cveImportCandidates) {
       const option = document.createElement("option");
       option.value = entry.dedupe_key;
@@ -5202,6 +5247,7 @@ async function openCveDialog(cve = null) {
       : "No local Stage 6 Disclosure reports are available.";
     submit.disabled = cveImportCandidates.length === 0;
   } catch (error) {
+    if (requestId !== cveDialogRequestSeq) return;
     message.textContent = `Failed to load Disclosure reports: ${error}`;
     submit.disabled = true;
   }
@@ -5700,11 +5746,17 @@ function route() {
   tabs.forEach((t) => t.classList.remove("tab-active"));
 
   if (!runMatch) {
-    // Leaving the run detail page: stop streaming its events.
+    // Leaving the run detail page: cancel pending reloads and stop streaming.
+    cancelScheduledRunDetailReload();
+    ++detailLoadSeq;
     disconnectDetailEvents();
     stopAuditProcessTree();
     liveDetailRunId = null;
     detailRunId = null;
+  }
+  if (!hash.startsWith("#/reproduction")) {
+    disconnectReproEvents();
+    activeReproKey = null;
   }
 
   if (runMatch) {
@@ -5721,7 +5773,13 @@ function route() {
     tabs.forEach((t) => {
       if (t.dataset.route === "history") t.classList.add("tab-active");
     });
-    loadTargetView(decodeURIComponent(targetMatch[1]));
+    let targetKey = targetMatch[1];
+    try {
+      targetKey = decodeURIComponent(targetMatch[1]);
+    } catch {
+      // Keep raw key if URL encoding is malformed instead of throwing URIError.
+    }
+    loadTargetView(targetKey);
   } else if (hash.startsWith("#/reproduction")) {
     views.reproduction.hidden = false;
     tabs.forEach((t) => {

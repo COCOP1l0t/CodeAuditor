@@ -12,7 +12,9 @@ each job task and inherited by its child tasks).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import threading
 import time
 from collections import deque
 from contextvars import ContextVar
@@ -126,6 +128,7 @@ class EventBus:
         self._subscribers: set[BoundedEventQueue] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._next_event_id = 0
+        self._lock = threading.Lock()
 
     def bind_loop(self) -> None:
         """Capture the running event loop (call from async context)."""
@@ -137,36 +140,45 @@ class EventBus:
     def clear(self) -> None:
         # Keep the id counter monotonic so a resuming client can never mistake
         # a post-clear event for one it has already seen.
-        self._buffer.clear()
+        with self._lock:
+            self._buffer.clear()
 
     def backlog(self) -> list[dict]:
-        return list(self._buffer)
+        with self._lock:
+            return list(self._buffer)
 
     def subscribe(self) -> BoundedEventQueue:
         self.bind_loop()
         queue = BoundedEventQueue(self._max_subscriber_events)
-        self._subscribers.add(queue)
+        with self._lock:
+            self._subscribers.add(queue)
         return queue
 
     def unsubscribe(self, queue: BoundedEventQueue) -> None:
-        self._subscribers.discard(queue)
+        with self._lock:
+            self._subscribers.discard(queue)
 
     def publish(self, event: dict) -> None:
         event.setdefault("ts", time.time())
-        self._next_event_id += 1
-        # Copy before tagging: the same event dict is fanned out to several
-        # buses, and each bus needs its own stable id.
-        stored = {**event, "_eid": self._next_event_id}
-        self._buffer.append(stored)
-        if not self._subscribers:
-            return
-        if self._loop is not None:
-            self._loop.call_soon_threadsafe(self._deliver, stored)
+        with self._lock:
+            self._next_event_id += 1
+            # Copy before tagging: the same event dict is fanned out to several
+            # buses, and each bus needs its own stable id.
+            stored = {**event, "_eid": self._next_event_id}
+            self._buffer.append(stored)
+            if not self._subscribers:
+                return
+            loop = self._loop
+        if loop is not None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._deliver, stored)
         else:
             self._deliver(stored)
 
     def _deliver(self, event: dict) -> None:
-        for queue in self._subscribers:
+        with self._lock:
+            subscribers = tuple(self._subscribers)
+        for queue in subscribers:
             queue.put_nowait(event)
 
 

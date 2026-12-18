@@ -24,7 +24,19 @@ def _run_stage_summary(run: dict) -> list[dict]:
     markers (``.markers/``), falling back to artifact presence for runs that
     predate marker-based tracking.
     """
-    base = Path(run.get("output_dir") or "")
+    raw_output_dir = str(run.get("output_dir") or "").strip()
+    if not raw_output_dir:
+        return [
+            {
+                "stage": stage,
+                "status": "pending",
+                "detail": "",
+                "items_done": 0,
+                "items_total": 0,
+            }
+            for stage in range(7)
+        ]
+    base = Path(raw_output_dir)
     persisted = read_stage_state(str(base)) if base.is_dir() else {}
     if persisted:
         result = []

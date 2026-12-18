@@ -4109,3 +4109,26 @@ def test_api_history_trajectory_marks_invalid_child_documents(tmp_path) -> None:
         "stage5-pocs/H-1/agent.invalid.json"
     ]
     assert body["children"][0]["valid"] is False
+
+
+def test_empty_output_dir_does_not_scan_cwd() -> None:
+    from code_auditor.web.history import _run_stage_summary
+    from code_auditor.web.server import _agent_log_paths, _scan_results
+
+    summary = _run_stage_summary({"output_dir": "", "status": "done"})
+    assert len(summary) == 7
+    assert all(stage["status"] == "pending" for stage in summary)
+    assert _agent_log_paths("") == []
+    results = _scan_results("")
+    assert results["output_dir"] == ""
+    assert results["vulnerabilities"] == []
+
+
+def test_app_js_escapes_trajectory_step_id_and_handles_local_worktree_runtime(
+    tmp_path,
+) -> None:
+    app = _make_app(tmp_path)
+    js = TestClient(app).get("/static/app.js").text
+    assert '#${escapeHtml(String(step.step_id || index + 1))}' in js
+    assert 'if (kind === "local-worktree")' in js
+    assert "cancelScheduledRunDetailReload" in js

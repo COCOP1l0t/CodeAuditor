@@ -213,23 +213,30 @@ def _sse_stream(bus, last_event_id: str | None = None) -> StreamingResponse:
     async def stream():
         # Subscribe inside the generator: an async generator that is never
         # started never runs its ``finally``, so subscribing in the endpoint
-        # leaked a queue per aborted response. Snapshot the backlog before
-        # subscribing so an event cannot be delivered from both the replay
-        # buffer and the live queue.
+        # leaked a queue per aborted response. Deduplicate by event id across
+        # the replay buffer and live queue so threaded publishes never emit twice.
         backlog = bus.backlog()
         queue = bus.subscribe()
+        last_sent_eid = resume_after if resume_after is not None else 0
         try:
             for event in backlog:
                 event_id = event.get("_eid")
-                if (
-                    resume_after is not None
-                    and isinstance(event_id, int)
-                    and event_id <= resume_after
-                ):
-                    continue
+                if isinstance(event_id, int):
+                    if event_id <= last_sent_eid:
+                        continue
+                    last_sent_eid = event_id
                 yield _sse(event)
             while True:
-                event = await queue.get()
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=30.0)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                event_id = event.get("_eid")
+                if isinstance(event_id, int):
+                    if event_id <= last_sent_eid:
+                        continue
+                    last_sent_eid = event_id
                 yield _sse(event)
         except asyncio.CancelledError:
             pass
@@ -243,14 +250,25 @@ def _sse_stream(bus, last_event_id: str | None = None) -> StreamingResponse:
     )
 
 
-# Bound what the trajectory index endpoint returns: a long audit can have
-# hundreds of child documents and some tool results spill to blob files.
+# Bound inline text responses so multi-hundred-MB logs/files never exhaust RAM.
 _TRAJECTORY_FILE_LIMIT = 8 * 1024 * 1024
+_INLINE_TEXT_FILE_LIMIT = 8 * 1024 * 1024
 _TRAJECTORY_MAX_CHILDREN = 500
 
 
 def _scan_results(output_dir: str) -> dict:
     """List audit artifacts under the output directory (relative paths)."""
+    if not output_dir or not str(output_dir).strip():
+        return {
+            "output_dir": "",
+            "vulnerabilities": [],
+            "poc_reports": [],
+            "disclosures": [],
+            "reproduction_review": [],
+            "reproduction_result": [],
+            "trajectories": [],
+            "agent_logs": [],
+        }
     base = Path(output_dir)
 
     def rel(pattern: str) -> list[str]:
@@ -278,16 +296,27 @@ def _scan_results(output_dir: str) -> dict:
 
 
 def _agent_log_paths(output_dir: str) -> list[Path]:
+    if not output_dir or not str(output_dir).strip():
+        return []
     base = Path(output_dir)
     if not base.is_dir():
         return []
-    paths = {
-        path
-        for pattern in _AGENT_LOG_PATTERNS
-        for path in base.glob(pattern)
-        if path.is_file()
-    }
-    return sorted(paths, key=lambda path: (path.stat().st_mtime, str(path)))
+    sortable: list[tuple[float, str, Path]] = []
+    seen: set[Path] = set()
+    for pattern in _AGENT_LOG_PATTERNS:
+        for path in base.glob(pattern):
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                if not path.is_file():
+                    continue
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            sortable.append((mtime, str(path), path))
+    sortable.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in sortable]
 
 
 def _latest_agent_log(output_dir: str) -> tuple[Path, str] | None:
@@ -311,7 +340,15 @@ def _agent_log_response(output_dir: str, download: bool):
             filename=f"{path.parent.name}-{path.name}",
         )
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
+        size = path.stat().st_size
+        if size > _INLINE_TEXT_FILE_LIMIT:
+            with path.open("rb") as stream:
+                stream.seek(size - _INLINE_TEXT_FILE_LIMIT)
+                content = stream.read(_INLINE_TEXT_FILE_LIMIT).decode(
+                    "utf-8", errors="replace"
+                )
+        else:
+            content = path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return PlainTextResponse(
@@ -330,7 +367,13 @@ def _output_file_response(output_dir: str, rel_path: str, download: bool):
             filename=Path(full).name,
         )
     try:
-        content = Path(full).read_text(encoding="utf-8", errors="replace")
+        full_path = Path(full)
+        if full_path.stat().st_size > _INLINE_TEXT_FILE_LIMIT:
+            raise HTTPException(
+                status_code=413,
+                detail="File is too large for inline viewing; download it instead.",
+            )
+        content = full_path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return PlainTextResponse(content)
@@ -1257,11 +1300,22 @@ def _register_reproduction_routes(ctx: _AppContext) -> None:
                 )
         except (OSError, RetentionError, RuntimeError, sqlite3.Error) as exc:
             if installed_new and os.path.isdir(active):
-                shutil.rmtree(active)
-            if moved_old and os.path.isdir(backup):
-                os.replace(backup, active)
+                try:
+                    shutil.rmtree(active)
+                except OSError as rollback_exc:
+                    logger.warning("Rollback failed removing %s: %s", active, rollback_exc)
+            if moved_old and os.path.isdir(backup) and not os.path.exists(active):
+                try:
+                    os.replace(backup, active)
+                except OSError as rollback_exc:
+                    logger.warning(
+                        "Rollback failed restoring %s to %s: %s",
+                        backup,
+                        active,
+                        rollback_exc,
+                    )
             if os.path.isdir(staging):
-                shutil.rmtree(staging)
+                shutil.rmtree(staging, ignore_errors=True)
             raise HTTPException(
                 status_code=409, detail=f"Could not apply draft: {exc}"
             ) from exc
@@ -1349,10 +1403,10 @@ def _register_reproduction_routes(ctx: _AppContext) -> None:
 
     @app.get("/api/reproduction/{job_key}/sandbox-executions")
     def reproduction_sandbox_executions(job_key: str) -> dict:
-        job = ctx.reproduction_job_or_404(job_key)
+        output_dir = ctx.reproduction_output_or_404(job_key)
         records = (
-            list_sandbox_executions(job.config.output_dir, job_key=job_key)
-            if job.config
+            list_sandbox_executions(output_dir, job_key=job_key)
+            if output_dir
             else []
         )
         return {

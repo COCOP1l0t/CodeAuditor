@@ -231,13 +231,15 @@ def load_web_settings(path: str = DEFAULT_SETTINGS_PATH) -> WebSettings:
         raise WebSettingsError(
             f"Unknown web settings: {', '.join(unknown)}"
         )
+    merged = {**defaults, **raw}
+    validated = _validate_settings(config_path, merged)
     if (
         removed_legacy_paths or removed_model
         or added_sandbox_mode or added_sandbox_runtime
     ) and not migrated_legacy_file:
-        _write_settings_file(config_path, {**defaults, **raw})
+        _write_settings_file(config_path, validated.serialized())
     harden_private_file(config_path)
-    return _validate_settings(config_path, {**defaults, **raw})
+    return validated
 
 
 def _validated_sandbox_mode(value: object) -> SandboxMode:

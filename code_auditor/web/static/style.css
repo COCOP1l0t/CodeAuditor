@@ -1479,14 +1479,6 @@ tr.run-row:hover {
   min-width: 0;
 }
 
-.history-run-kind {
-  color: var(--dim);
-  font-size: 0.72rem;
-  font-weight: 650;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
 .history-external {
   color: var(--dim);
   cursor: help;
@@ -1659,18 +1651,6 @@ tr.run-row:hover {
 
 .details-row a {
   color: var(--accent);
-}
-
-.disclosure-artifact-link {
-  color: #9cecff;
-  font-weight: 650;
-  text-decoration: underline;
-  text-decoration-thickness: 1px;
-  text-underline-offset: 0.18em;
-}
-
-.disclosure-artifact-link:hover {
-  color: #d2f7ff;
 }
 
 .raw-json {

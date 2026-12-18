@@ -836,10 +836,17 @@ class AuditJob:
         logger.warning("Released an interrupted %s scheduler task.", self.kind or "job")
         return True
 
+    async def _drain_usage_persist_task(self) -> None:
+        task = self._usage_persist_task
+        if task is not None and not task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+
     async def shutdown(self) -> None:
         """Persist a resumable terminal state before the Web worker exits."""
         self.reconcile()
         if self.state not in BUSY_STATES or self.task is None:
+            await self._drain_usage_persist_task()
             self._retry_pending_run_finish(force=True)
             return
         self.error = INTERRUPTED_AUDIT_ERROR
@@ -860,6 +867,7 @@ class AuditJob:
             pass
         except Exception as exc:
             logger.warning("Audit task raised while shutting down: %s", exc)
+        await self._drain_usage_persist_task()
 
     def stop(self) -> bool:
         """Cancel the running job. Returns False if it is not running."""
@@ -1169,6 +1177,7 @@ class AuditJob:
             self.error = str(e)
             logger.exception("Audit failed: %s", e)
         finally:
+            await self._drain_usage_persist_task()
             if self.state in BUSY_STATES:
                 self.state = STATE_CANCELLED
                 self.error = self.error or INTERRUPTED_AUDIT_ERROR
@@ -1445,14 +1454,20 @@ class AuditJob:
                 6,
                 items_done=1,
                 items_total=1,
-                detail=f"Agent disposition: {assessment['disposition']}",
+                detail=f"Agent disposition: {assessment.get('disposition') or 'unknown'}",
             )
             self.reporter.end_stage(6)
             self.state = STATE_DONE
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            for stage_entry in self.reporter.snapshot():
+                if stage_entry.get("status") == "running":
+                    self.reporter.fail_stage(int(stage_entry["stage"]), exc)
             self.state = STATE_CANCELLED
             logger.info("Reproduction cancelled.")
         except Exception as e:
+            for stage_entry in self.reporter.snapshot():
+                if stage_entry.get("status") == "running":
+                    self.reporter.fail_stage(int(stage_entry["stage"]), e)
             self.state = STATE_FAILED
             self.error = str(e)
             logger.exception("Reproduction failed: %s", e)

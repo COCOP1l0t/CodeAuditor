@@ -1232,7 +1232,7 @@ def test_repair_maintenance_statuses_marks_only_proven_superseded_rows(
     assert applied["planned"] == 1
     assert store.get_run(old_id)["status"] == RUN_SUPERSEDED
     assert store.get_run(old_id)["error"] == ""
-    assert "Run #%d" % new_id in store.get_run(old_id)["warning"]
+    assert f"Run #{new_id}" in store.get_run(old_id)["warning"]
 
 
 def test_repair_maintenance_statuses_downgrades_cleanup_race_to_warning(
@@ -1305,7 +1305,7 @@ def test_list_runs_filter_by_target(tmp_path) -> None:
     assert total == 1
     assert runs[0]["target"] == str(tmp_path)
 
-    runs, total = store.list_runs()
+    _runs, total = store.list_runs()
     assert total == 2
 
 
@@ -1348,7 +1348,7 @@ def test_import_results_tree_maps_targets_and_dates(tmp_path, monkeypatch) -> No
     by_target = {r["target"]: r for r in runs}
     assert "/repos/qemu" in by_target  # matched cloned repo
     assert by_target["/repos/qemu"]["started_at"] == datetime(2026, 1, 2).timestamp()
-    other = [r for r in runs if r["target"] != "/repos/qemu"][0]
+    other = next(r for r in runs if r["target"] != "/repos/qemu")
     assert other["target"] == str(root / "other")
     assert other["started_at"] == datetime(2026, 3, 4).timestamp()
 
@@ -1402,7 +1402,7 @@ def test_schema_migration_adds_identity_columns(tmp_path) -> None:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
     for col in ("repo_name", "commit", "submodules", "target_key", "dirty"):
         assert col in columns
-    runs, total = store.list_runs()
+    _runs, total = store.list_runs()
     assert total == 1  # existing row preserved
 
 

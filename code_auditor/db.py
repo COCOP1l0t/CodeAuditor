@@ -22,7 +22,8 @@ import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 from .config import AuditConfig
@@ -566,12 +567,23 @@ def _project_name_from_repo_url(repo_url: str, fallback: str) -> str:
     return fallback
 
 
-def _run_project(run: dict) -> str:
+def _run_project(run: Mapping[str, Any] | sqlite3.Row) -> str:
     """Return the Disclosure project identity used when a Run was synced."""
-    fallback = str(run.get("repo_name") or "") or os.path.basename(
-        os.path.realpath(str(run.get("target") or run.get("output_dir") or ""))
+    if isinstance(run, sqlite3.Row):
+        keys = set(run.keys())
+        repo_name = run["repo_name"] if "repo_name" in keys else None
+        target = run["target"] if "target" in keys else None
+        output_dir = run["output_dir"] if "output_dir" in keys else None
+        repo_url = run["repo_url"] if "repo_url" in keys else None
+    else:
+        repo_name = run.get("repo_name")
+        target = run.get("target")
+        output_dir = run.get("output_dir")
+        repo_url = run.get("repo_url")
+    fallback = str(repo_name or "") or os.path.basename(
+        os.path.realpath(str(target or output_dir or ""))
     )
-    return _project_name_from_repo_url(str(run.get("repo_url") or ""), fallback)
+    return _project_name_from_repo_url(str(repo_url or ""), fallback)
 
 
 def _has_local_disclosure_report(artifacts: list[dict[str, Any]]) -> bool:
@@ -907,16 +919,13 @@ def scan_output_dir(
             if not entry.is_dir() or not disclosure.is_dir():
                 continue
 
-            def _rel(name: str) -> str:
-                p = disclosure / name
+            def _rel(name: str, *, _disclosure: Path = disclosure) -> str:
+                p = _disclosure / name
                 return p.relative_to(base).as_posix() if p.is_file() else ""
 
             trigger_graph_path, asan_report_path = _retained_stage6_evidence(
                 disclosure, entry.name
             )
-
-            def _evidence_rel(path: str) -> str:
-                return Path(path).relative_to(base).as_posix() if path else ""
 
             result["disclosures"].append(
                 {
@@ -924,8 +933,16 @@ def scan_output_dir(
                     "report_path": _rel("report.md"),
                     "email_path": _rel("email.txt"),
                     "zip_path": _rel("disclosure.zip"),
-                    "trigger_graph_path": _evidence_rel(trigger_graph_path),
-                    "asan_report_path": _evidence_rel(asan_report_path),
+                    "trigger_graph_path": (
+                        Path(trigger_graph_path).relative_to(base).as_posix()
+                        if trigger_graph_path
+                        else ""
+                    ),
+                    "asan_report_path": (
+                        Path(asan_report_path).relative_to(base).as_posix()
+                        if asan_report_path
+                        else ""
+                    ),
                 }
             )
 
@@ -1075,9 +1092,8 @@ class AuditStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         # Concurrent web jobs write run/artifact rows from multiple tasks;
-        # WAL + a busy timeout keep readers and writers from tripping over
-        # each other's short transactions.
-        conn.execute("PRAGMA journal_mode = WAL")
+        # WAL (configured once in _init_schema) + a busy timeout keep readers
+        # and writers from tripping over each other's short transactions.
         conn.execute("PRAGMA busy_timeout = 30000")
         try:
             with conn:
@@ -1199,6 +1215,7 @@ class AuditStore:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(_SCHEMA)
             # Authentication is intentionally not part of CodeAuditor. Drop
             # credentials and bearer sessions left by older releases so the
@@ -1920,13 +1937,16 @@ class AuditStore:
                 if disclosure_dir != expected_dir or not os.path.isfile(report_path):
                     continue
                 graph_path, asan_path = evidence_for(disclosure_dir)
-
-                def stored_path(path: str) -> str:
-                    return (
-                        Path(os.path.relpath(path, output_dir)).as_posix()
-                        if path
-                        else ""
-                    )
+                stored_graph = (
+                    Path(os.path.relpath(graph_path, output_dir)).as_posix()
+                    if graph_path
+                    else ""
+                )
+                stored_asan = (
+                    Path(os.path.relpath(asan_path, output_dir)).as_posix()
+                    if asan_path
+                    else ""
+                )
 
                 cursor = conn.execute(
                     """
@@ -1938,11 +1958,11 @@ class AuditStore:
                     )
                     """,
                     (
-                        stored_path(graph_path),
-                        stored_path(asan_path),
+                        stored_graph,
+                        stored_asan,
                         row["id"],
-                        stored_path(graph_path),
-                        stored_path(asan_path),
+                        stored_graph,
+                        stored_asan,
                     ),
                 )
                 updated_disclosure_rows += cursor.rowcount
@@ -2096,6 +2116,7 @@ class AuditStore:
                     json.dumps(config.backends_used, ensure_ascii=False),
                 ),
             )
+            assert cursor.lastrowid is not None
             return int(cursor.lastrowid)
 
     def update_running_run_usage(
@@ -2651,6 +2672,7 @@ class AuditStore:
                         time.time(),
                     ),
                 )
+                assert cursor.lastrowid is not None
                 run_id = int(cursor.lastrowid)
         identity = capture_repo_identity(target)
         if identity["commit"]:
@@ -3075,10 +3097,11 @@ class AuditStore:
                 ("Stage 6 Email", email_path),
                 ("Stage 6 Zip", zip_path),
             )
-            artifacts = []
-            for label, path in stage_artifacts:
-                if path:
-                    artifacts.append({"label": label, "path": path})
+            artifacts = [
+                {"label": label, "path": artifact_path}
+                for label, artifact_path in stage_artifacts
+                if artifact_path
+            ]
             try:
                 finding = json.loads(row["raw_json"] or "{}")
             except (json.JSONDecodeError, TypeError):
@@ -3266,8 +3289,10 @@ class AuditStore:
             ).fetchall()
             link_rows = []
             registry_rows = []
-            if rows:
-                run_ids = [row["id"] for row in rows]
+            result = [dict(row) for row in rows]
+            project_by_run = {run["id"]: _run_project(run) for run in result}
+            if result:
+                run_ids = [run["id"] for run in result]
                 placeholders = ",".join("?" * len(run_ids))
                 link_rows = conn.execute(
                     f"""
@@ -3280,11 +3305,14 @@ class AuditStore:
                     """,
                     (*run_ids, *statuses),
                 ).fetchall()
+                projects = sorted(set(project_by_run.values()))
+                project_placeholders = ",".join("?" * len(projects))
                 registry_rows = conn.execute(
-                    """SELECT project, dedupe_key, deleted_at
-                    FROM disclosed_bugs"""
+                    f"""SELECT project, dedupe_key, deleted_at
+                    FROM disclosed_bugs
+                    WHERE project IN ({project_placeholders})""",
+                    projects,
                 ).fetchall()
-        result = [dict(row) for row in rows]
         by_run = {run["id"]: run for run in result}
         registry = {
             (row["project"], row["dedupe_key"]): row for row in registry_rows
@@ -3292,8 +3320,9 @@ class AuditStore:
         for run in result:
             run["disclosure_counts"] = {"active": 0, "trashed": 0, "missing": 0}
         for link in link_rows:
-            run = by_run[link["run_id"]]
-            entry = registry.get((_run_project(run), link["dedupe_key"]))
+            run_id = link["run_id"]
+            run = by_run[run_id]
+            entry = registry.get((project_by_run[run_id], link["dedupe_key"]))
             state = (
                 "trashed" if entry and entry["deleted_at"] is not None
                 else "active" if entry else "missing"
@@ -3417,8 +3446,8 @@ class AuditStore:
                 registry[entry["dedupe_key"]] = entry
             disclosure_counts = {"active": 0, "trashed": 0, "missing": 0}
             for vuln in run["vulnerabilities"]:
-                entry = registry.get(vuln.get("dedupe_key") or "")
-                if entry is None:
+                matched_entry = registry.get(vuln.get("dedupe_key") or "")
+                if matched_entry is None:
                     state = "missing"
                     reason = (
                         "not_registered"
@@ -3427,13 +3456,15 @@ class AuditStore:
                     )
                 else:
                     state = (
-                        "trashed" if entry.get("deleted_at") is not None else "active"
+                        "trashed"
+                        if matched_entry.get("deleted_at") is not None
+                        else "active"
                     )
                     reason = None
                 vuln["disclosure_project"] = project
                 vuln["disclosure_state"] = state
                 vuln["disclosure_missing_reason"] = reason
-                vuln["disclosure"] = entry
+                vuln["disclosure"] = matched_entry
                 disclosure_counts[state] += 1
             run["disclosure_counts"] = disclosure_counts
             run["reproduced_vulns_count"] = len(run["vulnerabilities"])
@@ -4627,10 +4658,8 @@ class AuditStore:
             item["payload"] = {}
         raw_result = item.get("result")
         if isinstance(raw_result, str):
-            try:
+            with contextlib.suppress(ValueError):
                 item["result"] = json.loads(raw_result)
-            except ValueError:
-                pass
         return item
 
     def enqueue_outbox_action(
@@ -5167,19 +5196,29 @@ class AuditStore:
         trashed: bool = False,
     ) -> list[dict]:
         self.purge_expired_disclosures()
-        deletion_filter = "deleted_at IS NOT NULL" if trashed else "deleted_at IS NULL"
+        clauses = ["deleted_at IS NOT NULL" if trashed else "deleted_at IS NULL"]
+        params: list[object] = []
+        if status:
+            clauses.append("review_status = ?")
+            params.append(status)
+        if project:
+            clauses.append("project = ?")
+            params.append(project)
+        where_sql = " AND ".join(clauses)
         with self._connect() as conn:
             entries = [
                 dict(row)
                 for row in conn.execute(
                     f"""
-                SELECT * FROM disclosed_bugs
-                WHERE {deletion_filter}
-                ORDER BY project, audit_finished_date DESC, id
-                """
+                    SELECT * FROM disclosed_bugs
+                    WHERE {where_sql}
+                    ORDER BY project, audit_finished_date DESC, id
+                    """,
+                    params,
                 ).fetchall()
             ]
-        with self._connect() as conn:
+            if not entries:
+                return []
             cve_rows = conn.execute(
                 """
                 SELECT l.dedupe_key, c.cve_id, c.cve_url
@@ -5187,22 +5226,10 @@ class AuditStore:
                 ORDER BY c.cve_id
                 """
             ).fetchall()
-            poc_rows = conn.execute(
+            reproduced_rows = conn.execute(
                 """
                 SELECT v.dedupe_key, v.run_id, v.vuln_id, v.title,
-                       p.report_path AS poc_report_path, r.output_dir,
-                       r.repo_name, r.repo_url, r.target
-                FROM vulnerabilities v
-                JOIN runs r ON r.id = v.run_id
-                JOIN pocs p
-                  ON p.run_id = v.run_id AND p.vuln_id = v.vuln_id
-                WHERE p.status = 'reproduced'
-                ORDER BY v.run_id DESC
-                """
-            ).fetchall()
-            history_rows = conn.execute(
-                """
-                SELECT v.dedupe_key, v.run_id, v.vuln_id, v.title,
+                       p.report_path AS poc_report_path,
                        r."commit", r.repo_name, r.repo_url, r.target, r.output_dir,
                        p.status AS poc_status
                 FROM vulnerabilities v
@@ -5213,6 +5240,19 @@ class AuditStore:
                 ORDER BY v.run_id DESC, v.vuln_id
                 """
             ).fetchall()
+            repro_sql = (
+                "SELECT * FROM reproduction_runs"
+                + (" WHERE project = ?" if project else "")
+                + " ORDER BY started_at DESC, job_key DESC"
+            )
+            reproduction_rows = conn.execute(
+                repro_sql,
+                (project,) if project else (),
+            ).fetchall()
+
+        needed_projects = {row["project"] for row in entries}
+        needed_identities = {(row["project"], row["dedupe_key"]) for row in entries}
+
         cves_by_key: dict[str, list[dict[str, str]]] = {}
         keys_by_cve: dict[str, list[str]] = {}
         for cve in cve_rows:
@@ -5220,34 +5260,51 @@ class AuditStore:
                 {"cve_id": cve["cve_id"], "cve_url": cve["cve_url"]}
             )
             keys_by_cve.setdefault(cve["cve_id"], []).append(cve["dedupe_key"])
+
         history_by_identity: dict[tuple[str, str], list[dict]] = {}
-        for raw in history_rows:
-            source = dict(raw)
-            identity = (_run_project(source), source["dedupe_key"])
-            for field in ("repo_name", "repo_url", "target", "output_dir"):
-                source.pop(field, None)
-            history_by_identity.setdefault(identity, []).append(source)
         poc_by_key: dict[tuple[str, str], dict] = {}
-        for poc in poc_rows:
+        for raw in reproduced_rows:
+            proj = _run_project(raw)
+            if proj not in needed_projects:
+                continue
+            identity = (proj, raw["dedupe_key"])
+            if identity in needed_identities:
+                history_by_identity.setdefault(identity, []).append(
+                    {
+                        "dedupe_key": raw["dedupe_key"],
+                        "run_id": raw["run_id"],
+                        "vuln_id": raw["vuln_id"],
+                        "title": raw["title"],
+                        "commit": raw["commit"],
+                        "poc_status": raw["poc_status"],
+                    }
+                )
+            if identity in poc_by_key:
+                continue
             report_path = _registered_stage5_report(
-                str(poc["output_dir"] or ""), poc["poc_report_path"]
+                str(raw["output_dir"] or ""), raw["poc_report_path"]
             )
             if report_path is None:
                 # A stale historical ``reproduced`` row without a retained
                 # report is not a runnable Terminal target.  Leave it out so
                 # the Disclosure view can show the explicit missing reason.
                 continue
-            item = dict(poc)
-            identity = (_run_project(item), poc["dedupe_key"])
-            for field in ("repo_name", "repo_url", "target", "output_dir"):
-                item.pop(field, None)
-            poc_by_key.setdefault(identity, item)
+            poc_by_key[identity] = {
+                "dedupe_key": raw["dedupe_key"],
+                "run_id": raw["run_id"],
+                "vuln_id": raw["vuln_id"],
+                "title": raw["title"],
+                "poc_report_path": raw["poc_report_path"],
+            }
+
         latest_reproductions: dict[tuple[str, str], dict] = {}
-        for reproduction in self.list_reproductions():
+        for repro_row in reproduction_rows:
+            reproduction = dict(repro_row)
             latest_reproductions.setdefault(
                 (reproduction["project"], reproduction["dedupe_key"]),
                 reproduction,
             )
+
         for row in entries:
             identity = (row["project"], row["dedupe_key"])
             row["history_sources"] = history_by_identity.get(identity, [])
@@ -5256,8 +5313,8 @@ class AuditStore:
             except (json.JSONDecodeError, TypeError):
                 artifacts = []
             terminal_paths = _terminal_paths(
-            artifacts, root=self.managed_results_dir
-        )
+                artifacts, root=self.managed_results_dir
+            )
             row["has_disclosure_report"] = _has_local_disclosure_report(artifacts)
             row["artifacts"] = [
                 {"index": index, "label": artifact.get("label") or "Artifact"}
@@ -5293,10 +5350,6 @@ class AuditStore:
                     )
                     if row["poc"] is not None:
                         break
-        if status:
-            entries = [row for row in entries if row["review_status"] == status]
-        if project:
-            entries = [row for row in entries if row["project"] == project]
         terms = (search or "").casefold().split()
         if terms:
             filtered: list[dict] = []

@@ -213,13 +213,16 @@ class AuditStore(_PlannerStoreMixin):
         for backend in legacy:
             entry = settings[backend]
             try:
-                self.save_provider_settings(
-                    backend,
-                    mode=entry["mode"],
-                    base_url=entry["base_url"],
-                    api_key=entry["api_key"],
-                    model=entry["model"],
-                )
+                encrypted = self._secret_cipher.encrypt(entry["api_key"])
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        UPDATE provider_settings
+                        SET api_key = ?, updated_at = ?
+                        WHERE backend = ? AND api_key = ?
+                        """,
+                        (encrypted, time.time(), backend, entry["api_key"]),
+                    )
             except SecretCipherError as exc:
                 logger.warning(
                     "Could not encrypt the stored %s API key: %s", backend, exc
@@ -773,7 +776,9 @@ class AuditStore(_PlannerStoreMixin):
                         WHERE pocs.run_id = runs.id
                           AND pocs.status IN ({reproduced_placeholders})
                     ), disclosures_count = (
-                        SELECT COUNT(*) FROM disclosures WHERE disclosures.run_id = runs.id
+                        SELECT COUNT(*) FROM disclosures
+                        WHERE disclosures.run_id = runs.id
+                          AND COALESCE(disclosures.report_path, '') != ''
                     ) WHERE id = ?
                     """,
                     (*reproduced_statuses, run_id),
@@ -1704,6 +1709,7 @@ class AuditStore(_PlannerStoreMixin):
             if latest_mtime is None or mtime > latest_mtime:
                 latest_mtime = mtime
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             # Importing the same directory twice must not create two History
             # rows (and duplicated artifact counts); reuse the existing row.
             existing = conn.execute(
@@ -1999,13 +2005,33 @@ class AuditStore(_PlannerStoreMixin):
         if protected_keys:
             retained.extend(str(key) for key in protected_keys)
         retained = sorted(set(retained))
-        if retained:
-            placeholders = ",".join("?" * len(retained))
-            conn.execute(
-                f"DELETE FROM {table} WHERE run_id = ? "
-                f"AND {key_column} NOT IN ({placeholders})",
-                (run_id, *retained),
-            )
+        retained_set = set(retained)
+        if retained_set:
+            if len(retained_set) <= 500:
+                sorted_retained = sorted(retained_set)
+                placeholders = ",".join("?" * len(sorted_retained))
+                conn.execute(
+                    f"DELETE FROM {table} WHERE run_id = ? "
+                    f"AND {key_column} NOT IN ({placeholders})",
+                    (run_id, *sorted_retained),
+                )
+            else:
+                existing_keys = [
+                    str(row[0])
+                    for row in conn.execute(
+                        f"SELECT {key_column} FROM {table} WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchall()
+                ]
+                to_delete = [k for k in existing_keys if k not in retained_set]
+                for offset in range(0, len(to_delete), 500):
+                    chunk = to_delete[offset : offset + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    conn.execute(
+                        f"DELETE FROM {table} WHERE run_id = ? "
+                        f"AND {key_column} IN ({placeholders})",
+                        (run_id, *chunk),
+                    )
         else:
             conn.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
 
@@ -2242,6 +2268,7 @@ class AuditStore(_PlannerStoreMixin):
                         ELSE disclosed_bugs.model_backend END,
                     artifact_links = excluded.artifact_links,
                     updated_at = excluded.updated_at
+                WHERE disclosed_bugs.deleted_at IS NULL
                 """,
                 (
                     project,
@@ -2322,20 +2349,13 @@ class AuditStore(_PlannerStoreMixin):
             ).fetchone()[0]
             rows = conn.execute(
                 f"""
-                SELECT r.*, (
-                    SELECT COUNT(*)
-                    FROM vulnerabilities v
-                    JOIN pocs p
-                      ON p.run_id = v.run_id AND p.vuln_id = v.vuln_id
-                    WHERE v.run_id = r.id
-                      AND p.status IN ({status_placeholders})
-                ) AS reproduced_vulns_count
+                SELECT r.*
                 FROM runs r
                 {where}
                 ORDER BY r.id DESC
                 LIMIT ? OFFSET ?
                 """,
-                (*statuses, *args, limit, offset),
+                (*args, limit, offset),
             ).fetchall()
             link_rows = []
             registry_rows = []
@@ -2355,23 +2375,26 @@ class AuditStore(_PlannerStoreMixin):
                     """,
                     (*run_ids, *statuses),
                 ).fetchall()
-                projects = sorted(set(project_by_run.values()))
-                project_placeholders = ",".join("?" * len(projects))
-                registry_rows = conn.execute(
-                    f"""SELECT project, dedupe_key, deleted_at
-                    FROM disclosed_bugs
-                    WHERE project IN ({project_placeholders})""",
-                    projects,
-                ).fetchall()
+                if link_rows:
+                    projects = sorted(set(project_by_run.values()))
+                    project_placeholders = ",".join("?" * len(projects))
+                    registry_rows = conn.execute(
+                        f"""SELECT project, dedupe_key, deleted_at
+                        FROM disclosed_bugs
+                        WHERE project IN ({project_placeholders})""",
+                        projects,
+                    ).fetchall()
         by_run = {run["id"]: run for run in result}
         registry = {
             (row["project"], row["dedupe_key"]): row for row in registry_rows
         }
         for run in result:
+            run["reproduced_vulns_count"] = 0
             run["disclosure_counts"] = {"active": 0, "trashed": 0, "missing": 0}
         for link in link_rows:
             run_id = link["run_id"]
             run = by_run[run_id]
+            run["reproduced_vulns_count"] += 1
             entry = registry.get((project_by_run[run_id], link["dedupe_key"]))
             state = (
                 "trashed" if entry and entry["deleted_at"] is not None
@@ -2559,6 +2582,7 @@ class AuditStore(_PlannerStoreMixin):
     def register_history_disclosure(self, run_id: int, vuln_id: str) -> dict:
         """Create the catalogue link from one retained reproduced Run finding."""
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT r.*, v.dedupe_key, d.report_path
@@ -3136,23 +3160,25 @@ class AuditStore(_PlannerStoreMixin):
         vulns: list[dict] = []
         with self._connect() as conn:
             run_ids = [r["id"] for r in runs]
-            placeholders = ",".join("?" * len(run_ids))
             statuses = sorted(REPRODUCED_STATUSES)
             status_placeholders = ",".join("?" * len(statuses))
-            rows = conn.execute(
-                f"""
-                SELECT v.*, p.status AS poc_status, p.report_path AS poc_report_path,
-                       d.report_path AS disclosure_report_path,
-                       d.zip_path AS disclosure_zip_path
-                FROM vulnerabilities v
-                JOIN pocs p ON p.run_id = v.run_id AND p.vuln_id = v.vuln_id
-                LEFT JOIN disclosures d ON d.run_id = v.run_id AND d.vuln_id = v.vuln_id
-                WHERE v.run_id IN ({placeholders})
-                  AND p.status IN ({status_placeholders})
-                """,
-                (*run_ids, *statuses),
-            ).fetchall()
-            vulns = [dict(r) for r in rows]
+            for offset in range(0, len(run_ids), 500):
+                chunk = run_ids[offset : offset + 500]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"""
+                    SELECT v.*, p.status AS poc_status, p.report_path AS poc_report_path,
+                           d.report_path AS disclosure_report_path,
+                           d.zip_path AS disclosure_zip_path
+                    FROM vulnerabilities v
+                    JOIN pocs p ON p.run_id = v.run_id AND p.vuln_id = v.vuln_id
+                    LEFT JOIN disclosures d ON d.run_id = v.run_id AND d.vuln_id = v.vuln_id
+                    WHERE v.run_id IN ({placeholders})
+                      AND p.status IN ({status_placeholders})
+                    """,
+                    (*chunk, *statuses),
+                ).fetchall()
+                vulns.extend(dict(r) for r in rows)
         severity_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
         vulns.sort(
             key=lambda v: (
@@ -3265,17 +3291,11 @@ class AuditStore(_PlannerStoreMixin):
 
     # ── Database-backed Disclosure catalogue ───────────────────────────
 
-    def _entry_has_local_disclosure_report(self, entry: dict[str, Any]) -> bool:
-        return entry.get("has_disclosure_report") is True
-
     def list_cve_import_candidates(self) -> list[dict[str, Any]]:
         """Return confirmed local Disclosures that can be associated with a CVE."""
         result = []
-        for entry in self.list_disclosed():
-            if (
-                not self._entry_has_local_disclosure_report(entry)
-                or entry.get("review_status") != "confirmed"
-            ):
+        for entry in self.list_disclosed(status="confirmed"):
+            if not entry.get("has_disclosure_report"):
                 continue
             result.append(
                 {
@@ -3495,7 +3515,7 @@ class AuditStore(_PlannerStoreMixin):
                 return []
             cve_rows = conn.execute(
                 """
-                SELECT l.dedupe_key, c.cve_id, c.cve_url
+                SELECT l.dedupe_key, c.project, c.cve_id, c.cve_url
                 FROM cve_links l JOIN cves c ON c.cve_id = l.cve_id
                 ORDER BY c.cve_id
                 """
@@ -3527,10 +3547,14 @@ class AuditStore(_PlannerStoreMixin):
         needed_projects = {row["project"] for row in entries}
         needed_identities = {(row["project"], row["dedupe_key"]) for row in entries}
 
-        cves_by_key: dict[str, list[dict[str, str]]] = {}
+        cves_by_key: dict[tuple[str, str], list[dict[str, str]]] = {}
         keys_by_cve: dict[str, list[str]] = {}
         for cve in cve_rows:
-            cves_by_key.setdefault(cve["dedupe_key"], []).append(
+            cve_identity = (
+                str(cve["project"] or "").casefold(),
+                str(cve["dedupe_key"] or ""),
+            )
+            cves_by_key.setdefault(cve_identity, []).append(
                 {"cve_id": cve["cve_id"], "cve_url": cve["cve_url"]}
             )
             keys_by_cve.setdefault(cve["cve_id"], []).append(cve["dedupe_key"])
@@ -3586,8 +3610,10 @@ class AuditStore(_PlannerStoreMixin):
                 artifacts = json.loads(row.pop("artifact_links") or "[]")
             except (json.JSONDecodeError, TypeError):
                 artifacts = []
-            terminal_paths = _terminal_paths(
-                artifacts, root=self.managed_results_dir
+            terminal_paths = (
+                None
+                if trashed
+                else _terminal_paths(artifacts, root=self.managed_results_dir)
             )
             row["has_disclosure_report"] = _has_local_disclosure_report(artifacts)
             row["artifacts"] = [
@@ -3604,7 +3630,13 @@ class AuditStore(_PlannerStoreMixin):
                 else None
             )
             row["cves"] = (
-                cves_by_key.get(row.get("dedupe_key") or "", [])
+                cves_by_key.get(
+                    (
+                        str(row.get("project") or "").casefold(),
+                        str(row.get("dedupe_key") or ""),
+                    ),
+                    [],
+                )
                 if row.get("review_status") == "confirmed"
                 else []
             )
@@ -3849,12 +3881,27 @@ class AuditStore(_PlannerStoreMixin):
         return {"label": artifact.get("label") or "Artifact", "path": path}
 
     def disclosed_summary(self) -> dict:
-        entries = self.list_disclosed()
-        counts: dict[str, int] = {}
-        for entry in entries:
-            review_status = entry["review_status"]
-            counts[review_status] = counts.get(review_status, 0) + 1
-        projects = sorted({entry["project"] for entry in entries})
+        self.purge_expired_disclosures()
+        with self._connect() as conn:
+            count_rows = conn.execute(
+                """
+                SELECT COALESCE(review_status, 'unreviewed') AS review_status,
+                       COUNT(*) AS count
+                FROM disclosed_bugs
+                WHERE deleted_at IS NULL
+                GROUP BY COALESCE(review_status, 'unreviewed')
+                """
+            ).fetchall()
+            project_rows = conn.execute(
+                """
+                SELECT DISTINCT project
+                FROM disclosed_bugs
+                WHERE deleted_at IS NULL
+                ORDER BY project
+                """
+            ).fetchall()
+        counts = {str(row["review_status"]): int(row["count"]) for row in count_rows}
+        projects = [str(row["project"]) for row in project_rows]
         return {"counts": counts, "projects": projects}
 
     def set_disclosed_status(self, project: str, dedupe_key: str, status: str) -> bool:
@@ -3914,6 +3961,7 @@ class AuditStore(_PlannerStoreMixin):
         values = [str(metadata.get(field) or "") for field in fields]
         assignments = ", ".join(f"{field} = ?" for field in fields)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             disclosed = conn.execute(
                 """
                 SELECT review_status FROM disclosed_bugs
@@ -3980,5 +4028,14 @@ class AuditStore(_PlannerStoreMixin):
                 conn.executemany(
                     "INSERT INTO cve_links (cve_id, dedupe_key) VALUES (?, ?)",
                     [(cve_id, dedupe_key) for cve_id in normalized_cve_ids],
+                )
+                conn.execute(
+                    """
+                    DELETE FROM cves
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM cve_links
+                        WHERE cve_links.cve_id = cves.cve_id
+                    )
+                    """
                 )
         return cursor.rowcount > 0

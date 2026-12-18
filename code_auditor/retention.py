@@ -1,6 +1,7 @@
 """Validation and atomic export for bounded PoC retention manifests."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -268,6 +269,7 @@ def _hash_retained_file(
     *,
     role: str = "",
     capture_prefix: bool = False,
+    max_file_bytes: int | None = None,
 ) -> tuple[str, int, bytes]:
     """Stream-hash one regular retained file without following symlinks.
 
@@ -276,14 +278,37 @@ def _hash_retained_file(
     """
     path = root.joinpath(*PurePosixPath(relative_path).parts)
     needs_text_check = role in _PORTABLE_TEXT_ROLES or role in _SCAN_IF_TEXT_ROLES
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if os.name != "nt":
+        flags |= getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, flags)
     except OSError as exc:
         raise RetentionError(f"cannot read retained file {relative_path}: {exc}") from exc
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise RetentionError(f"retained path must be a regular file: {relative_path}")
+        if info.st_nlink != 1:
+            raise RetentionError(f"retained file must not be hard-linked: {relative_path}")
+        if max_file_bytes is not None and info.st_size > max_file_bytes:
+            raise RetentionError(
+                f"retained file exceeds {max_file_bytes} bytes: {relative_path}"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
         with os.fdopen(fd, "rb") as stream:
             if needs_text_check:
-                content = stream.read()
+                if max_file_bytes is not None:
+                    content = stream.read(max_file_bytes + 1)
+                    if len(content) > max_file_bytes:
+                        raise RetentionError(
+                            f"retained file exceeds {max_file_bytes} bytes: {relative_path}"
+                        )
+                else:
+                    content = stream.read()
                 _validate_portable_text_bytes(content, relative_path, role)
                 prefix = content[:256] if capture_prefix else b""
                 return hashlib.sha256(content).hexdigest(), len(content), prefix
@@ -291,10 +316,14 @@ def _hash_retained_file(
             size = 0
             prefix = b""
             while chunk := stream.read(65536):
+                size += len(chunk)
+                if max_file_bytes is not None and size > max_file_bytes:
+                    raise RetentionError(
+                        f"retained file exceeds {max_file_bytes} bytes: {relative_path}"
+                    )
                 if capture_prefix and len(prefix) < 256:
                     prefix += chunk[: 256 - len(prefix)]
                 hasher.update(chunk)
-                size += len(chunk)
             return hasher.hexdigest(), size, prefix
     except OSError as exc:
         raise RetentionError(f"cannot read retained file {relative_path}: {exc}") from exc
@@ -451,19 +480,22 @@ def _validate_manifest_entry(
         raise RetentionError(
             f"retained file exceeds {max_file_bytes} bytes: {relative_path}"
         )
-    digest, _actual_size, prefix = _hash_retained_file(
+    digest, actual_size, prefix = _hash_retained_file(
         root,
         relative_path,
         role=str(role),
         capture_prefix=(relative_path == entrypoint),
+        max_file_bytes=max_file_bytes,
     )
+    if actual_size != file_stat.st_size:
+        raise RetentionError(f"retained file changed during validation: {relative_path}")
     if schema_version == 2:
         declared_size = entry.get("size")
         declared_digest = entry.get("sha256")
         if (
             not isinstance(declared_size, int)
             or isinstance(declared_size, bool)
-            or declared_size != file_stat.st_size
+            or declared_size != actual_size
         ):
             raise RetentionError(f"retained file size mismatch: {relative_path}")
         if (
@@ -596,9 +628,12 @@ def _copy_regular_file(source: Path, destination: Path) -> None:
                 shutil.copyfileobj(source_stream, destination_stream, length=1024 * 1024)
                 destination_stream.flush()
                 os.fsync(destination_fd)
+            if hasattr(os, "fchmod"):
+                os.fchmod(destination_fd, stat.S_IMODE(source_stat.st_mode))
         finally:
             os.close(destination_fd)
-        os.chmod(destination, stat.S_IMODE(source_stat.st_mode))
+        if not hasattr(os, "fchmod"):
+            os.chmod(destination, stat.S_IMODE(source_stat.st_mode))
     finally:
         os.close(source_fd)
 
@@ -667,25 +702,26 @@ def export_retained_artifacts(
         )
         staged_manifest = staging / RETAIN_MANIFEST_FILENAME
         harden_private_file(staged_manifest)
-        if destination.exists():
+        if os.path.lexists(destination):
             os.replace(destination, backup)
             moved_previous = True
         try:
             os.replace(staging, destination)
-        except Exception:
-            if moved_previous and not destination.exists():
+        except BaseException:
+            if moved_previous and not os.path.lexists(destination):
                 os.replace(backup, destination)
                 moved_previous = False
             raise
         if moved_previous:
-            shutil.rmtree(backup)
             moved_previous = False
+            shutil.rmtree(backup, ignore_errors=True)
         harden_private_file(destination / RETAIN_MANIFEST_FILENAME)
     finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-        if moved_previous and backup.exists() and not destination.exists():
-            os.replace(backup, destination)
-        elif backup.exists():
-            shutil.rmtree(backup)
+        if os.path.lexists(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+        if moved_previous and os.path.lexists(backup) and not os.path.lexists(destination):
+            with contextlib.suppress(OSError):
+                os.replace(backup, destination)
+        elif os.path.lexists(backup):
+            shutil.rmtree(backup, ignore_errors=True)
     return manifest

@@ -404,7 +404,7 @@ def scan_output_dir(output_dir: str, repo_url: str = "") -> dict[str, Any]:
     vuln_dir = Path(stage_dir(str(base), 4))
     if vuln_dir.is_dir():
         for path in sorted(vuln_dir.glob("*.json")):
-            if path.name == "semantic-dedupe.json" or path.parent.name == "_pending":
+            if path.name == "semantic-dedupe.json":
                 continue
             vuln = _parse_vuln(path, repo_url)
             if vuln:
@@ -415,15 +415,30 @@ def scan_output_dir(output_dir: str, repo_url: str = "") -> dict[str, Any]:
     pocs_dir = Path(stage_dir(str(base), 5))
     if pocs_dir.is_dir():
         scanned_vuln_ids: set[str] = set()
+        pocs_by_id: dict[str, dict[str, Any]] = {}
         for report in sorted(pocs_dir.glob("*/report.md")):
+            is_fp_dir = report.parent.name.endswith("_fp")
             vuln_id = report.parent.name.removesuffix("_fp")
+            if vuln_id in pocs_by_id:
+                if is_fp_dir:
+                    logger.warning(
+                        "Stage 5: Ignoring duplicate _fp report %s because %s already exists",
+                        report,
+                        pocs_by_id[vuln_id]["report_path"],
+                    )
+                    continue
+                logger.warning(
+                    "Stage 5: Preferring non-_fp report %s over %s",
+                    report,
+                    pocs_by_id[vuln_id]["report_path"],
+                )
             scanned_vuln_ids.add(vuln_id)
             status = read_reproduction_status(str(report)) or "unknown"
             # The directory suffix is the stage contract for a failed or
             # otherwise non-actionable reproduction.  Normalize stale agent
             # prose (for example, ``partially-reproduced``) so maintenance
             # backfills do not retry the same failed candidate indefinitely.
-            if report.parent.name.endswith("_fp"):
+            if is_fp_dir:
                 status = "false-positive"
             trigger_graph = report.parent / TRIGGER_GRAPH_FILENAME
             trigger_graph_path = ""
@@ -451,15 +466,14 @@ def scan_output_dir(output_dir: str, repo_url: str = "") -> dict[str, Any]:
                     )
                 else:
                     asan_report_path = asan_report.relative_to(base).as_posix()
-            result["pocs"].append(
-                {
-                    "vuln_id": vuln_id,
-                    "status": status,
-                    "report_path": report.relative_to(base).as_posix(),
-                    "trigger_graph_path": trigger_graph_path,
-                    "asan_report_path": asan_report_path,
-                }
-            )
+            pocs_by_id[vuln_id] = {
+                "vuln_id": vuln_id,
+                "status": status,
+                "report_path": report.relative_to(base).as_posix(),
+                "trigger_graph_path": trigger_graph_path,
+                "asan_report_path": asan_report_path,
+            }
+        result["pocs"].extend(pocs_by_id.values())
         # PoC tasks whose agent died before writing a report (e.g. API quota
         # exhaustion) leave a directory without report.md. Record them as
         # errors so History shows the gap instead of hiding it.

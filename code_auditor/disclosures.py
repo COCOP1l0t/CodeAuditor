@@ -27,17 +27,16 @@ def display_list(value: Any) -> list[str]:
 
 
 def _normalize_text(value: Any) -> str:
-    return " ".join(single_line(value).lower().split())
+    return single_line(value).lower()
 
 
 def _normalize_path_text(value: Any) -> str:
-    return " ".join(single_line(value).replace("\\", "/").split())
+    return single_line(value).replace("\\", "/")
 
 
 def _normalize_list(value: Any) -> list[str]:
-    return sorted(
-        {_normalize_text(item) for item in display_list(value) if _normalize_text(item)}
-    )
+    normalized = {_normalize_text(item) for item in display_list(value)}
+    return sorted(item for item in normalized if item)
 
 
 def build_dedupe_key(finding: dict[str, Any], repo_url: str | None) -> str:
@@ -68,21 +67,22 @@ def extract_email_subject(email_path: str | None) -> str | None:
     """Extract a possibly folded Subject header from a disclosure email."""
     if not email_path:
         return None
+    header_lines: list[str] = []
     try:
-        content = Path(email_path).read_text(encoding="utf-8", errors="replace")
+        with Path(email_path).open(encoding="utf-8", errors="replace") as stream:
+            for raw_line in stream:
+                line = raw_line.rstrip("\r\n")
+                if not line.strip():
+                    # Subject-like text in the body is not a mail header.
+                    break
+                header_lines.append(line)
     except OSError:
         return None
-    lines = content.splitlines()
-    for index, line in enumerate(lines):
-        if not line.strip():
-            # Subject-like text in the body is not a mail header.
-            break
+    for index, line in enumerate(header_lines):
         if not line.lower().startswith("subject:"):
             continue
         parts = [line.split(":", 1)[1].strip()]
-        for next_line in lines[index + 1 :]:
-            if not next_line.strip():
-                break
+        for next_line in header_lines[index + 1 :]:
             if next_line[0] in " \t":
                 parts.append(next_line.strip())
                 continue

@@ -26,8 +26,22 @@ CREATE TABLE IF NOT EXISTS runs (
     findings_count INTEGER DEFAULT 0,
     vulns_count INTEGER DEFAULT 0,
     pocs_reproduced_count INTEGER DEFAULT 0,
-    disclosures_count INTEGER DEFAULT 0
+    disclosures_count INTEGER DEFAULT 0,
+    repo_name TEXT DEFAULT '',
+    repo_url TEXT DEFAULT '',
+    branch TEXT DEFAULT '',
+    "commit" TEXT DEFAULT '',
+    dirty INTEGER DEFAULT 0,
+    submodules TEXT DEFAULT '[]',
+    target_key TEXT DEFAULT '',
+    backends_used TEXT DEFAULT '[]',
+    models_used TEXT DEFAULT '[]',
+    usage_stats TEXT DEFAULT '{}',
+    warning TEXT DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_runs_output_dir ON runs(output_dir);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+CREATE INDEX IF NOT EXISTS idx_runs_target ON runs(target);
 CREATE TABLE IF NOT EXISTS findings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -41,7 +55,6 @@ CREATE TABLE IF NOT EXISTS findings (
     raw_json TEXT NOT NULL,
     UNIQUE(run_id, finding_key)
 );
-CREATE INDEX IF NOT EXISTS idx_findings_run ON findings(run_id);
 CREATE TABLE IF NOT EXISTS vulnerabilities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -64,7 +77,6 @@ CREATE TABLE IF NOT EXISTS vulnerabilities (
     raw_json TEXT NOT NULL,
     UNIQUE(run_id, vuln_id)
 );
-CREATE INDEX IF NOT EXISTS idx_vulnerabilities_run ON vulnerabilities(run_id);
 CREATE INDEX IF NOT EXISTS idx_vulnerabilities_dedupe ON vulnerabilities(dedupe_key);
 CREATE TABLE IF NOT EXISTS pocs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,7 +88,7 @@ CREATE TABLE IF NOT EXISTS pocs (
     asan_report_path TEXT,
     UNIQUE(run_id, vuln_id)
 );
-CREATE INDEX IF NOT EXISTS idx_pocs_run ON pocs(run_id);
+CREATE INDEX IF NOT EXISTS idx_pocs_status_run_vuln ON pocs(status, run_id, vuln_id);
 CREATE TABLE IF NOT EXISTS disclosures (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -88,7 +100,6 @@ CREATE TABLE IF NOT EXISTS disclosures (
     asan_report_path TEXT,
     UNIQUE(run_id, vuln_id)
 );
-CREATE INDEX IF NOT EXISTS idx_disclosures_run ON disclosures(run_id);
 CREATE TABLE IF NOT EXISTS disclosed_bugs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project TEXT NOT NULL,
@@ -110,7 +121,7 @@ CREATE TABLE IF NOT EXISTS disclosed_bugs (
     UNIQUE(project, dedupe_key)
 );
 CREATE INDEX IF NOT EXISTS idx_disclosed_status ON disclosed_bugs(review_status);
-CREATE INDEX IF NOT EXISTS idx_disclosed_project ON disclosed_bugs(project);
+CREATE INDEX IF NOT EXISTS idx_disclosed_dedupe ON disclosed_bugs(dedupe_key);
 CREATE TABLE IF NOT EXISTS reproduction_runs (
     job_key TEXT PRIMARY KEY,
     disclosure_id INTEGER REFERENCES disclosed_bugs(id) ON DELETE SET NULL,
@@ -160,6 +171,7 @@ CREATE TABLE IF NOT EXISTS cves (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cves_project ON cves(project);
+CREATE INDEX IF NOT EXISTS idx_cves_project_lower ON cves(lower(project));
 CREATE TABLE IF NOT EXISTS cve_links (
     cve_id TEXT NOT NULL REFERENCES cves(cve_id) ON DELETE CASCADE,
     dedupe_key TEXT NOT NULL,
@@ -177,8 +189,8 @@ CREATE TABLE IF NOT EXISTS analysis_units (
     target_key TEXT DEFAULT '',
     UNIQUE(run_id, au_id)
 );
-CREATE INDEX IF NOT EXISTS idx_analysis_units_run ON analysis_units(run_id);
-CREATE INDEX IF NOT EXISTS idx_analysis_units_target_key ON analysis_units(target_key);
+CREATE INDEX IF NOT EXISTS idx_analysis_units_target_run
+    ON analysis_units(target_key, run_id DESC);
 CREATE TABLE IF NOT EXISTS provider_settings (
     backend TEXT PRIMARY KEY CHECK(backend IN ('claude', 'codex')),
     mode TEXT NOT NULL DEFAULT 'local' CHECK(mode IN ('local', 'custom')),
@@ -201,7 +213,6 @@ CREATE TABLE IF NOT EXISTS intents (
     created_at REAL NOT NULL,
     UNIQUE(run_id, intent_id)
 );
-CREATE INDEX IF NOT EXISTS idx_intents_run ON intents(run_id);
 CREATE TABLE IF NOT EXISTS work_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -224,7 +235,6 @@ CREATE TABLE IF NOT EXISTS work_items (
     updated_at REAL NOT NULL,
     UNIQUE(run_id, work_item_id)
 );
-CREATE INDEX IF NOT EXISTS idx_work_items_run ON work_items(run_id);
 CREATE TABLE IF NOT EXISTS planner_decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -238,7 +248,6 @@ CREATE TABLE IF NOT EXISTS planner_decisions (
     created_at REAL NOT NULL,
     UNIQUE(run_id, decision_id)
 );
-CREATE INDEX IF NOT EXISTS idx_planner_decisions_run ON planner_decisions(run_id);
 CREATE TABLE IF NOT EXISTS observations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -257,7 +266,6 @@ CREATE TABLE IF NOT EXISTS observations (
     created_at REAL NOT NULL,
     UNIQUE(run_id, observation_id)
 );
-CREATE INDEX IF NOT EXISTS idx_observations_run ON observations(run_id);
 CREATE TABLE IF NOT EXISTS work_edges (
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     src_type TEXT NOT NULL DEFAULT '',
@@ -284,7 +292,6 @@ CREATE TABLE IF NOT EXISTS outbox_actions (
     updated_at REAL NOT NULL,
     UNIQUE(run_id, action_id)
 );
-CREATE INDEX IF NOT EXISTS idx_outbox_actions_run ON outbox_actions(run_id);
 CREATE INDEX IF NOT EXISTS idx_outbox_actions_run_status
     ON outbox_actions(run_id, status);
 CREATE TABLE IF NOT EXISTS intent_metrics (
@@ -303,7 +310,6 @@ CREATE TABLE IF NOT EXISTS intent_metrics (
     created_at REAL NOT NULL,
     UNIQUE(run_id, intent_id)
 );
-CREATE INDEX IF NOT EXISTS idx_intent_metrics_run ON intent_metrics(run_id);
 CREATE INDEX IF NOT EXISTS idx_intent_metrics_run_model
     ON intent_metrics(run_id, model);
 """

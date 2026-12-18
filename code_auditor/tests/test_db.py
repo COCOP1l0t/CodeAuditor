@@ -2890,3 +2890,111 @@ def test_merged_analysis_units_unions_runs_and_collapses_identical(tmp_path) -> 
         "AU-2.json",
         "AU-3.json",
     ]
+
+
+def test_list_disclosed_isolates_cves_by_project_and_cleans_orphans(tmp_path: Path) -> None:
+    store = AuditStore(str(tmp_path / "history.db"))
+    shared_key = "sha256:shared-dedupe"
+    report_a = tmp_path / "a-report.md"
+    report_b = tmp_path / "b-report.md"
+    report_a.write_text("# A\n", encoding="utf-8")
+    report_b.write_text("# B\n", encoding="utf-8")
+    with store._connect() as conn:
+        for proj, report in (("proj-a", report_a), ("proj-b", report_b)):
+            conn.execute(
+                """
+                INSERT INTO disclosed_bugs (
+                    project, dedupe_key, title, review_status, artifact_links, updated_at
+                ) VALUES (?, ?, ?, 'confirmed', ?, 1.0)
+                """,
+                (
+                    proj,
+                    shared_key,
+                    f"Bug in {proj}",
+                    json.dumps([{"label": "Stage 6 Report", "path": str(report)}]),
+                ),
+            )
+        conn.execute(
+            """
+            INSERT INTO cves (
+                cve_id, project, year, cve_url, reference_links, updated_at
+            ) VALUES ('CVE-2026-1111', 'proj-a', 2026, 'https://cve.org/CVE-2026-1111', '[]', 1.0)
+            """
+        )
+        conn.execute(
+            "INSERT INTO cve_links (cve_id, dedupe_key) VALUES ('CVE-2026-1111', ?)",
+            (shared_key,),
+        )
+
+    by_project = {row["project"]: row for row in store.list_disclosed()}
+    assert [c["cve_id"] for c in by_project["proj-a"]["cves"]] == ["CVE-2026-1111"]
+    assert by_project["proj-b"]["cves"] == []
+    assert store.disclosed_summary()["counts"]["confirmed"] == 2
+
+    # Unlinking the last disclosure via update_disclosed_entry deletes the orphan CVE row.
+    assert store.update_disclosed_entry("proj-a", shared_key, {"title": "Updated A"}, cve_ids=[])
+    assert store.dashboard_summary()["cves"]["total"] == 0
+
+
+def test_sync_disclosures_does_not_overwrite_trashed_artifact_links(tmp_path: Path) -> None:
+    store = AuditStore(str(tmp_path / "history.db"))
+    out1 = tmp_path / "out1"
+    out2 = tmp_path / "out2"
+    for out_dir in (out1, out2):
+        (out_dir / "stage4-vulnerabilities").mkdir(parents=True)
+        (out_dir / "stage4-vulnerabilities" / "H-01.json").write_text(
+            json.dumps(
+                {
+                    "id": "H-01",
+                    "title": "Heap overflow",
+                    "severity": "High",
+                    "cvss_score": 8.0,
+                    "location": "src/a.c:10",
+                    "cwe_id": "CWE-122",
+                    "vulnerability_class": "Memory Corruption",
+                    "trigger": "bad input",
+                    "data_flow_trace": {
+                        "entry_point": "main",
+                        "propagation_chain": ["main -> parse"],
+                        "neutralizing_checks": "none",
+                        "sink": "memcpy",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out_dir / "stage5-pocs" / "H-01").mkdir(parents=True)
+        (out_dir / "stage5-pocs" / "H-01" / "report.md").write_text(
+            "Reproduction Status: reproduced\n", encoding="utf-8"
+        )
+        (out_dir / "stage6-disclosures" / "H-01" / "disclosure").mkdir(parents=True)
+        (out_dir / "stage6-disclosures" / "H-01" / "disclosure" / "report.md").write_text(
+            "# Disclosure\n", encoding="utf-8"
+        )
+        (out_dir / "stage6-disclosures" / "H-01" / "disclosure" / "email.txt").write_text(
+            "Subject: Heap overflow\n\nBody\n", encoding="utf-8"
+        )
+
+    target = tmp_path / "demo-proj"
+    target.mkdir()
+    store.record_run(AuditConfig(target=str(target), output_dir=str(out1)), status=RUN_DONE)
+    disclosed = store.list_disclosed()
+    assert len(disclosed) == 1
+    proj, key = disclosed[0]["project"], disclosed[0]["dedupe_key"]
+    assert store.trash_disclosure(proj, key)
+
+    with store._connect() as conn:
+        before_links = conn.execute(
+            "SELECT artifact_links FROM disclosed_bugs WHERE project = ? AND dedupe_key = ?",
+            (proj, key),
+        ).fetchone()["artifact_links"]
+
+    # Recording a second run with the same dedupe_key must NOT overwrite the trashed row's links.
+    store.record_run(AuditConfig(target=str(target), output_dir=str(out2)), status=RUN_DONE)
+    with store._connect() as conn:
+        after_links = conn.execute(
+            "SELECT artifact_links FROM disclosed_bugs WHERE project = ? AND dedupe_key = ?",
+            (proj, key),
+        ).fetchone()["artifact_links"]
+    assert after_links == before_links
+    assert str(out2) not in after_links

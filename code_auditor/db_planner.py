@@ -410,10 +410,7 @@ class _PlannerStoreMixin:
         result = []
         for row in rows:
             item = dict(row)
-            try:
-                item["payload"] = json.loads(item.get("payload") or "{}")
-            except (TypeError, ValueError):
-                item["payload"] = {}
+            item["payload"] = _loads_json_dict(item.get("payload"))
             result.append(item)
         return result
 
@@ -462,11 +459,59 @@ class _PlannerStoreMixin:
     def get_planner_replay_bundle(
         self, run_id: int
     ) -> dict[str, list[dict[str, Any]]]:
-        """Return decisions, intents, and work items for replaying one run."""
+        """Return decisions, intents, and work items for replaying one run atomically."""
+        with self._connect() as conn:
+            decision_rows = conn.execute(
+                "SELECT * FROM planner_decisions WHERE run_id = ? "
+                "ORDER BY created_at, id",
+                (run_id,),
+            ).fetchall()
+            intent_rows = conn.execute(
+                "SELECT * FROM intents WHERE run_id = ? ORDER BY stage, intent_id",
+                (run_id,),
+            ).fetchall()
+            work_item_rows = conn.execute(
+                "SELECT * FROM work_items WHERE run_id = ? ORDER BY stage, id",
+                (run_id,),
+            ).fetchall()
+
+        decisions = []
+        for row in decision_rows:
+            item = dict(row)
+            item["intent_ids"] = _loads_json_list(item.get("intent_ids"))
+            item["suppressed"] = _loads_json_list(item.get("suppressed"))
+            item["budget"] = _loads_json_dict(item.get("budget"))
+            raw_trigger = item.get("trigger")
+            if isinstance(raw_trigger, str):
+                with contextlib.suppress(ValueError):
+                    parsed_trigger = json.loads(raw_trigger)
+                    if isinstance(parsed_trigger, (dict, list)):
+                        item["trigger"] = parsed_trigger
+            decisions.append(item)
+
+        intents = []
+        for row in intent_rows:
+            item = dict(row)
+            item["payload"] = _loads_json_dict(item.get("payload"))
+            intents.append(item)
+
+        work_items = []
+        for row in work_item_rows:
+            item = dict(row)
+            item["artifacts"] = _loads_json_list(item.get("artifacts"))
+            item["depends_on"] = _loads_json_list(item.get("depends_on"))
+            raw_report = item.get("last_report")
+            if isinstance(raw_report, str):
+                with contextlib.suppress(ValueError):
+                    parsed_report = json.loads(raw_report)
+                    if isinstance(parsed_report, (dict, list)):
+                        item["last_report"] = parsed_report
+            work_items.append(item)
+
         return {
-            "decisions": self.list_planner_decisions(run_id),
-            "intents": self.list_planner_intents(run_id),
-            "work_items": self.list_work_items(run_id),
+            "decisions": decisions,
+            "intents": intents,
+            "work_items": work_items,
         }
 
     # ── HITL outbox & per-intent metrics (P3) ──────────────────────────
@@ -688,7 +733,7 @@ class _PlannerStoreMixin:
                     )
                 raise ValueError(
                     f"Cannot mark outbox action {action_key!r} as {status!r} from "
-                    f"{existing['status']!r}; expected 'approved'"
+                    f"{existing['status']!r}; expected 'approved' or 'executing'"
                 )
             row = self._fetch_outbox_row(conn, run_id, action_key)
         assert row is not None

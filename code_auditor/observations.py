@@ -288,6 +288,10 @@ def _safe_mirror_path(
         digest = hashlib.sha256(file_path.encode("utf-8", errors="replace")).hexdigest()[:8]
         stem = candidate.name.removesuffix(".md")
         candidate = (candidate.parent / f"{stem}-{digest}.md").resolve()
+        suffix = 2
+        while candidate in used_paths:
+            candidate = (candidate.parent / f"{stem}-{digest}-{suffix}.md").resolve()
+            suffix += 1
 
     used_paths.add(candidate)
     return candidate
@@ -305,6 +309,11 @@ def render_observations_mirror(
     ``output_dir / 'observations'`` is impossible.
     """
     if not observations:
+        observations_root = (Path(output_dir) / "observations").resolve()
+        if observations_root.is_dir():
+            for existing in observations_root.rglob("*.md"):
+                if existing.is_file() and not existing.is_symlink():
+                    existing.unlink(missing_ok=True)
         return []
 
     observations_root = (Path(output_dir) / "observations").resolve()
@@ -367,5 +376,10 @@ def render_observations_mirror(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("\n".join(lines_out), encoding="utf-8")
         written.append(target)
+
+    written_set = set(written)
+    for existing in observations_root.rglob("*.md"):
+        if existing.is_file() and not existing.is_symlink() and existing.resolve() not in written_set:
+            existing.unlink(missing_ok=True)
 
     return sorted(written)

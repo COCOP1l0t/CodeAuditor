@@ -75,19 +75,24 @@ def _registered_path(output: Path, value: object) -> Path | None:
 
 def _database_state(
     db_path: str | os.PathLike[str],
+    *,
+    run_quick_check: bool = True,
 ) -> dict[str, Any]:
+    from .db_scan import _run_project
+
     resolved = Path(db_path).expanduser().resolve()
     if not resolved.is_file():
         raise ReviewedCleanupError(f"audit database is missing: {resolved}")
     try:
-        connection = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+        connection = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
         connection.row_factory = sqlite3.Row
         try:
-            quick_check = str(connection.execute("PRAGMA quick_check").fetchone()[0])
-            if quick_check != "ok":
-                raise ReviewedCleanupError(
-                    f"audit database quick_check failed: {quick_check}"
-                )
+            if run_quick_check:
+                quick_check = str(connection.execute("PRAGMA quick_check").fetchone()[0])
+                if quick_check != "ok":
+                    raise ReviewedCleanupError(
+                        f"audit database quick_check failed: {quick_check}"
+                    )
             active_outputs = {
                 os.path.realpath(os.path.expanduser(str(row[0])))
                 for row in connection.execute(
@@ -95,26 +100,66 @@ def _database_state(
                 ).fetchall()
                 if row and row[0]
             }
+            def _table_columns(table: str) -> set[str]:
+                return {
+                    str(col["name"])
+                    for col in connection.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+
+            run_cols = _table_columns("runs")
+            disclosed_cols = _table_columns("disclosed_bugs")
+            disclosure_cols = _table_columns("disclosures")
+
+            has_project_scope = (
+                "project" in disclosed_cols
+                and ({"repo_name", "repo_url", "target"} & run_cols)
+            )
+            run_extra_select = "".join(
+                f", r.{col}" for col in ("repo_name", "repo_url", "target") if col in run_cols
+            )
             mappings = connection.execute(
-                """
-                SELECT r.output_dir, v.vuln_id, p.status AS poc_status,
-                       disclosed_bugs.review_status
+                f"""
+                SELECT r.output_dir{run_extra_select},
+                       v.vuln_id, v.dedupe_key, p.status AS poc_status
                 FROM vulnerabilities v
                 JOIN runs r ON r.id = v.run_id
                 LEFT JOIN pocs p
                   ON p.run_id = v.run_id AND p.vuln_id = v.vuln_id
-                LEFT JOIN disclosed_bugs
-                  ON disclosed_bugs.dedupe_key = v.dedupe_key
                 """
             ).fetchall()
+            deleted_filter = (
+                " WHERE deleted_at IS NULL" if "deleted_at" in disclosed_cols else ""
+            )
+            if has_project_scope:
+                active_disclosed_by_project: dict[tuple[str, str], str | None] = {
+                    (str(row["project"] or ""), str(row["dedupe_key"] or "")): row["review_status"]
+                    for row in connection.execute(
+                        f"SELECT project, dedupe_key, review_status FROM disclosed_bugs{deleted_filter}"
+                    ).fetchall()
+                }
+                active_disclosed_by_key: dict[str, str | None] = {}
+            else:
+                active_disclosed_by_project = {}
+                active_disclosed_by_key = {
+                    str(row["dedupe_key"] or ""): row["review_status"]
+                    for row in connection.execute(
+                        f"SELECT dedupe_key, review_status FROM disclosed_bugs{deleted_filter}"
+                    ).fetchall()
+                }
+            d_graph_col = (
+                "d.trigger_graph_path" if "trigger_graph_path" in disclosure_cols else "NULL"
+            )
+            d_asan_col = (
+                "d.asan_report_path" if "asan_report_path" in disclosure_cols else "NULL"
+            )
             registered_rows = connection.execute(
-                """
+                f"""
                 SELECT r.output_dir, p.report_path, p.trigger_graph_path,
                        p.asan_report_path, NULL AS email_path, NULL AS zip_path
                 FROM pocs p JOIN runs r ON r.id = p.run_id
                 UNION ALL
-                SELECT r.output_dir, d.report_path, NULL, NULL,
-                       d.email_path, d.zip_path
+                SELECT r.output_dir, d.report_path, {d_graph_col},
+                       {d_asan_col}, d.email_path, d.zip_path
                 FROM disclosures d JOIN runs r ON r.id = d.run_id
                 """
             ).fetchall()
@@ -128,12 +173,23 @@ def _database_state(
 
     by_artifact: dict[tuple[str, str], list[dict[str, str | None]]] = defaultdict(list)
     for row in mappings:
+        if has_project_scope:
+            row_dict = dict(row)
+            row_dict.setdefault("repo_name", "")
+            row_dict.setdefault("repo_url", "")
+            row_dict.setdefault("target", "")
+            project = _run_project(row_dict)
+            review_status = active_disclosed_by_project.get(
+                (project, str(row["dedupe_key"] or ""))
+            )
+        else:
+            review_status = active_disclosed_by_key.get(str(row["dedupe_key"] or ""))
         by_artifact[
             (os.path.realpath(str(row["output_dir"])), str(row["vuln_id"]))
         ].append(
             {
                 "poc_status": row["poc_status"],
-                "review_status": row["review_status"],
+                "review_status": review_status,
             }
         )
 
@@ -287,7 +343,7 @@ def build_reviewed_cleanup_report(
 ) -> dict[str, Any]:
     """Build a read-only cleanup plan gated by reproduced bug review status."""
     root = _resolve_results_root(results_root)
-    database = _database_state(db_path)
+    database = _database_state(db_path, run_quick_check=False)
     active_outputs: set[str] = database["active_outputs"]
     mappings = database["by_artifact"]
     registered_paths: set[Path] = database["registered_paths"]
@@ -433,7 +489,7 @@ def _revalidate_target(
     root: Path,
     db_path: str | os.PathLike[str],
 ) -> None:
-    database = _database_state(db_path)
+    database = _database_state(db_path, run_quick_check=False)
     if database["active_outputs"]:
         raise ReviewedCleanupError("an audit became active during cleanup")
     output = Path(item["output"]).resolve()

@@ -143,8 +143,32 @@ class FineGrainedPlanner:
         self._emitted_stage3_set: set[str] = set()
         self._processed_followups: set[str] = set()
         self._pending_suppressed: list[dict[str, Any]] = []
+        self._vuln_id_cache: dict[str, str] = {}
         self._stage5_selected: list[str] | None = None
         self._stage5_selection_computed = False
+
+    def _vuln_id_for_path(self, path: str) -> str:
+        cached = self._vuln_id_cache.get(path)
+        if cached is not None:
+            return cached
+        vuln_id = _extract_vuln_id(path)
+        self._vuln_id_cache[path] = vuln_id
+        return vuln_id
+
+    @staticmethod
+    def _track_unique(keys: list[str], seen: set[str], key: str) -> None:
+        if key not in seen:
+            seen.add(key)
+            keys.append(key)
+
+    def _budget_suppression_reason(self, depth: int) -> str | None:
+        if self.budget is None:
+            return None
+        if self.budget.exhausted():
+            return "budget exhausted"
+        if not self.budget.check_depth(depth):
+            return f"depth {depth} exceeds max_depth {self.budget.max_depth}"
+        return None
 
     def _next_decision_id(self) -> str:
         self._decision_seq += 1
@@ -291,9 +315,9 @@ class FineGrainedPlanner:
             stage6_deps: tuple[str, ...] = ("stage5",)
         else:
             stage6_deps = tuple(
-                f"stage5:{_extract_vuln_id(p)}"
+                dep
                 for p in (self._stage5_selected or ())
-                if f"stage5:{_extract_vuln_id(p)}" in view.completed_keys
+                if (dep := f"stage5:{self._vuln_id_for_path(p)}") in view.completed_keys
             )
         step = self._coarse_stage_step(view, "disclose", 6, depends_on=stage6_deps)
         if step is not None:
@@ -528,7 +552,7 @@ class FineGrainedPlanner:
             suppressed = [
                 {
                     "vuln_path": path,
-                    "vuln_id": _extract_vuln_id(path),
+                    "vuln_id": self._vuln_id_for_path(path),
                     "reason": "filtered by stage5 selection policy",
                 }
                 for path in vuln_files
@@ -553,7 +577,7 @@ class FineGrainedPlanner:
         repro_keys: list[str] = []
         stage5_deps = self._stage5_deps(view)
         for vuln_path in selected:
-            vuln_id = _extract_vuln_id(vuln_path)
+            vuln_id = self._vuln_id_for_path(vuln_path)
             key = f"stage5:{vuln_id}"
             repro_keys.append(key)
             if key in known:
@@ -810,7 +834,7 @@ class DynamicPlanner(FineGrainedPlanner):
             self._processed_followups.add(idem_key)
 
             depth = self._compute_followup_depth(fu)
-            if self.budget is not None and self.budget.exhausted():
+            if suppression_reason := self._budget_suppression_reason(depth):
                 trace_suppressed.append(
                     {
                         "idempotency_key": idem_key,
@@ -818,22 +842,7 @@ class DynamicPlanner(FineGrainedPlanner):
                         "subject_id": subject_id,
                         "depth": depth,
                         "rule": "dynamic_trace_flow",
-                        "reason": "budget exhausted",
-                    }
-                )
-                continue
-            if self.budget is not None and not self.budget.check_depth(depth):
-                trace_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": "trace_flow",
-                        "subject_id": subject_id,
-                        "depth": depth,
-                        "rule": "dynamic_trace_flow",
-                        "reason": (
-                            f"depth {depth} exceeds max_depth "
-                            f"{self.budget.max_depth}"
-                        ),
+                        "reason": suppression_reason,
                     }
                 )
                 continue
@@ -847,9 +856,9 @@ class DynamicPlanner(FineGrainedPlanner):
             if source_work_item:
                 fu_inputs.setdefault("source_work_item", source_work_item)
             self._depths[idem_key] = depth
-            if idem_key not in self._emitted_stage3_set:
-                self._emitted_stage3_set.add(idem_key)
-                self._emitted_stage3_keys.append(idem_key)
+            self._track_unique(
+                self._emitted_stage3_keys, self._emitted_stage3_set, idem_key
+            )
             trace_intents.append(
                 Intent(
                     intent_id=self._next_intent_id(),
@@ -901,7 +910,7 @@ class DynamicPlanner(FineGrainedPlanner):
             self._processed_followups.add(idem_key)
 
             depth = self._compute_followup_depth(fu)
-            if self.budget is not None and self.budget.exhausted():
+            if suppression_reason := self._budget_suppression_reason(depth):
                 split_suppressed.append(
                     {
                         "idempotency_key": idem_key,
@@ -909,22 +918,7 @@ class DynamicPlanner(FineGrainedPlanner):
                         "subject_id": subject_id,
                         "depth": depth,
                         "rule": "dynamic_split_au",
-                        "reason": "budget exhausted",
-                    }
-                )
-                continue
-            if self.budget is not None and not self.budget.check_depth(depth):
-                split_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": "split_au",
-                        "subject_id": subject_id,
-                        "depth": depth,
-                        "rule": "dynamic_split_au",
-                        "reason": (
-                            f"depth {depth} exceeds max_depth "
-                            f"{self.budget.max_depth}"
-                        ),
+                        "reason": suppression_reason,
                     }
                 )
                 continue
@@ -957,9 +951,9 @@ class DynamicPlanner(FineGrainedPlanner):
                 fu_inputs.setdefault("source_work_item", source_work_item)
             self._depths[idem_key] = depth
             self._emitted_split_count += 1
-            if idem_key not in self._emitted_stage3_set:
-                self._emitted_stage3_set.add(idem_key)
-                self._emitted_stage3_keys.append(idem_key)
+            self._track_unique(
+                self._emitted_stage3_keys, self._emitted_stage3_set, idem_key
+            )
             split_intents.append(
                 Intent(
                     intent_id=self._next_intent_id(),
@@ -992,12 +986,16 @@ class DynamicPlanner(FineGrainedPlanner):
             self._pending_suppressed.extend(split_suppressed)
 
         if not view.is_stage_settled(3, self._emitted_stage3_keys):
+            settled = view.completed_keys | view.failed_keys | view.dropped_keys
+            pending_count = sum(
+                1 for k in self._emitted_stage3_keys if k not in settled
+            )
             return self._decision(
                 "waiting for stage 3 intents to settle",
                 intents=(),
                 done=False,
                 rule="stage3_barrier",
-                trigger={"stage": 3, "pending_count": len(self._emitted_stage3_keys)},
+                trigger={"stage": 3, "pending_count": pending_count},
             )
         return None
 
@@ -1074,7 +1072,7 @@ class DynamicPlanner(FineGrainedPlanner):
             self._processed_followups.add(idem_key)
 
             depth = self._compute_followup_depth(fu)
-            if self.budget is not None and self.budget.exhausted():
+            if suppression_reason := self._budget_suppression_reason(depth):
                 variant_suppressed.append(
                     {
                         "idempotency_key": idem_key,
@@ -1082,22 +1080,7 @@ class DynamicPlanner(FineGrainedPlanner):
                         "variant_id": variant_id,
                         "depth": depth,
                         "rule": "dynamic_stage4_variant",
-                        "reason": "budget exhausted",
-                    }
-                )
-                continue
-            if self.budget is not None and not self.budget.check_depth(depth):
-                variant_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": fu_kind,
-                        "variant_id": variant_id,
-                        "depth": depth,
-                        "rule": "dynamic_stage4_variant",
-                        "reason": (
-                            f"depth {depth} exceeds max_depth "
-                            f"{self.budget.max_depth}"
-                        ),
+                        "reason": suppression_reason,
                     }
                 )
                 continue
@@ -1109,9 +1092,11 @@ class DynamicPlanner(FineGrainedPlanner):
             inputs = dict(fu_inputs)
             if finding_path:
                 inputs["finding_path"] = finding_path
-                if finding_path not in self._stage4_finding_path_set:
-                    self._stage4_finding_path_set.add(finding_path)
-                    self._stage4_finding_paths.append(finding_path)
+                self._track_unique(
+                    self._stage4_finding_paths,
+                    self._stage4_finding_path_set,
+                    finding_path,
+                )
             inputs.setdefault("variant_id", variant_id)
             inputs["depth"] = depth
             inputs.setdefault("is_variant", True)
@@ -1119,9 +1104,11 @@ class DynamicPlanner(FineGrainedPlanner):
                 inputs.setdefault("source_work_item", source_work_item)
 
             self._depths[idem_key] = depth
-            if idem_key not in self._emitted_stage4_eval_set:
-                self._emitted_stage4_eval_set.add(idem_key)
-                self._emitted_stage4_eval_keys.append(idem_key)
+            self._track_unique(
+                self._emitted_stage4_eval_keys,
+                self._emitted_stage4_eval_set,
+                idem_key,
+            )
             variant_intents.append(
                 Intent(
                     intent_id=self._next_intent_id(),
@@ -1208,7 +1195,7 @@ class DynamicPlanner(FineGrainedPlanner):
         repro_intents: list[Intent] = []
         stage5_deps = self._stage5_deps(view)
         for vuln_path in selected:
-            vuln_id = _extract_vuln_id(vuln_path)
+            vuln_id = self._vuln_id_for_path(vuln_path)
             self._vuln_paths[vuln_id] = vuln_path
             key = f"stage5:{vuln_id}"
             self._depths.setdefault(key, 0)
@@ -1272,17 +1259,81 @@ class DynamicPlanner(FineGrainedPlanner):
         retest_intents: list[Intent] = []
         retest_suppressed: list[dict[str, Any]] = []
         retest_parents: set[str] = set()
+        queued_retests: dict[str, int] = {}
+        settled = view.completed_keys | view.failed_keys | view.dropped_keys
 
         def _vuln_attempts(vuln_id: str) -> tuple[int, int]:
             vuln_items = items_by_vuln.get(vuln_id, [])
-            settled = view.completed_keys | view.failed_keys | view.dropped_keys
-            total_attempts = sum(
-                max(1, int(getattr(it, "attempts", 0) or 0))
-                for it in vuln_items
-                if it.work_item_id in settled
+            in_tick = queued_retests.get(vuln_id, 0)
+            total_attempts = (
+                sum(
+                    max(1, int(getattr(it, "attempts", 0) or 0))
+                    for it in vuln_items
+                    if it.work_item_id in settled
+                )
+                + in_tick
             )
-            prior_retests = sum(1 for it in vuln_items if it.kind == "retest")
+            prior_retests = sum(1 for it in vuln_items if it.kind == "retest") + in_tick
             return total_attempts, prior_retests
+
+        def _try_enqueue_retest(
+            *,
+            vuln_id: str,
+            vuln_path: str,
+            idem_key: str,
+            attempt: int,
+            depth: int,
+            total_attempts: int,
+            strategy: str,
+            parent_key: str,
+            include_parent_in_suppression: bool = False,
+        ) -> None:
+            reason: str | None = None
+            if total_attempts >= self.max_retest_attempts:
+                reason = f"max_retest_attempts ({self.max_retest_attempts}) reached"
+            else:
+                reason = self._budget_suppression_reason(depth)
+            if reason is not None:
+                entry: dict[str, Any] = {
+                    "idempotency_key": idem_key,
+                    "kind": "retest",
+                    "vuln_id": vuln_id,
+                    "attempt": attempt,
+                    "depth": depth,
+                    "rule": "dynamic_stage5_retest",
+                    "reason": reason,
+                }
+                if include_parent_in_suppression:
+                    entry["parent_key"] = parent_key
+                retest_suppressed.append(entry)
+                return
+            if parent_key:
+                retest_parents.add(parent_key)
+            self._depths[idem_key] = depth
+            self._track_unique(
+                self._emitted_stage5_keys, self._emitted_stage5_set, idem_key
+            )
+            queued_retests[vuln_id] = queued_retests.get(vuln_id, 0) + 1
+            retest_intents.append(
+                Intent(
+                    intent_id=self._next_intent_id(),
+                    run_id=self.run_id,
+                    kind="retest",
+                    stage=5,
+                    subject=Subject("vulnerability", vuln_id),
+                    idempotency_key=idem_key,
+                    inputs={
+                        "vuln_path": vuln_path,
+                        "strategy": strategy,
+                        "attempt": attempt,
+                        "parent_key": parent_key,
+                        "depth": depth,
+                    },
+                    depends_on=(),
+                    priority=5,
+                    created_by="dynamic",
+                )
+            )
 
         # 1. Explicit retest follow-ups from workers.
         for idx, fu in enumerate(view.followups):
@@ -1307,7 +1358,7 @@ class DynamicPlanner(FineGrainedPlanner):
                 or fu.get("subject_id")
                 or fu.get("id")
                 or (parent_item.subject_id if parent_item is not None else "")
-                or (_extract_vuln_id(vuln_path) if vuln_path else f"vuln-{idx}")
+                or (self._vuln_id_for_path(vuln_path) if vuln_path else f"vuln-{idx}")
             ).strip()
             if not vuln_path:
                 vuln_path = self._vuln_paths.get(vuln_id, "")
@@ -1338,81 +1389,20 @@ class DynamicPlanner(FineGrainedPlanner):
             depth = self._compute_followup_depth(
                 {**fu, "source_work_item": parent_key}
             )
-            if total_attempts >= self.max_retest_attempts:
-                retest_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": "retest",
-                        "vuln_id": vuln_id,
-                        "attempt": attempt,
-                        "depth": depth,
-                        "rule": "dynamic_stage5_retest",
-                        "reason": (
-                            f"max_retest_attempts ({self.max_retest_attempts}) reached"
-                        ),
-                    }
-                )
-                continue
-            if self.budget is not None and self.budget.exhausted():
-                retest_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": "retest",
-                        "vuln_id": vuln_id,
-                        "attempt": attempt,
-                        "depth": depth,
-                        "rule": "dynamic_stage5_retest",
-                        "reason": "budget exhausted",
-                    }
-                )
-                continue
-            if self.budget is not None and not self.budget.check_depth(depth):
-                retest_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": "retest",
-                        "vuln_id": vuln_id,
-                        "attempt": attempt,
-                        "depth": depth,
-                        "rule": "dynamic_stage5_retest",
-                        "reason": (
-                            f"depth {depth} exceeds max_depth "
-                            f"{self.budget.max_depth}"
-                        ),
-                    }
-                )
-                continue
-
             strategy = str(
                 fu.get("strategy")
                 or fu_inputs.get("strategy")
                 or _RETEST_STRATEGIES[(attempt - 1) % len(_RETEST_STRATEGIES)]
             )
-            if parent_key:
-                retest_parents.add(parent_key)
-            self._depths[idem_key] = depth
-            if idem_key not in self._emitted_stage5_set:
-                self._emitted_stage5_set.add(idem_key)
-                self._emitted_stage5_keys.append(idem_key)
-            retest_intents.append(
-                Intent(
-                    intent_id=self._next_intent_id(),
-                    run_id=self.run_id,
-                    kind="retest",
-                    stage=5,
-                    subject=Subject("vulnerability", vuln_id),
-                    idempotency_key=idem_key,
-                    inputs={
-                        "vuln_path": vuln_path,
-                        "strategy": strategy,
-                        "attempt": attempt,
-                        "parent_key": parent_key,
-                        "depth": depth,
-                    },
-                    depends_on=(),
-                    priority=5,
-                    created_by="dynamic",
-                )
+            _try_enqueue_retest(
+                vuln_id=vuln_id,
+                vuln_path=vuln_path,
+                idem_key=idem_key,
+                attempt=attempt,
+                depth=depth,
+                total_attempts=total_attempts,
+                strategy=strategy,
+                parent_key=parent_key,
             )
 
         # 2. Failed or dropped Stage 5 reproduce/retest items.
@@ -1433,7 +1423,7 @@ class DynamicPlanner(FineGrainedPlanner):
                 continue
             vuln_id = failed_item.subject_id
             vuln_items = items_by_vuln.get(vuln_id, [])
-            if any(
+            if queued_retests.get(vuln_id, 0) > 0 or any(
                 it.work_item_id in view.completed_keys
                 or it.work_item_id in view.running_keys
                 for it in vuln_items
@@ -1448,81 +1438,16 @@ class DynamicPlanner(FineGrainedPlanner):
                 continue
             self._processed_retests.add(idem_key)
 
-            depth = self._depths.get(key, 0) + 1
-            if total_attempts >= self.max_retest_attempts:
-                retest_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": "retest",
-                        "vuln_id": vuln_id,
-                        "attempt": attempt,
-                        "depth": depth,
-                        "parent_key": key,
-                        "rule": "dynamic_stage5_retest",
-                        "reason": (
-                            f"max_retest_attempts ({self.max_retest_attempts}) reached"
-                        ),
-                    }
-                )
-                continue
-            if self.budget is not None and self.budget.exhausted():
-                retest_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": "retest",
-                        "vuln_id": vuln_id,
-                        "attempt": attempt,
-                        "depth": depth,
-                        "parent_key": key,
-                        "rule": "dynamic_stage5_retest",
-                        "reason": "budget exhausted",
-                    }
-                )
-                continue
-            if self.budget is not None and not self.budget.check_depth(depth):
-                retest_suppressed.append(
-                    {
-                        "idempotency_key": idem_key,
-                        "kind": "retest",
-                        "vuln_id": vuln_id,
-                        "attempt": attempt,
-                        "depth": depth,
-                        "parent_key": key,
-                        "rule": "dynamic_stage5_retest",
-                        "reason": (
-                            f"depth {depth} exceeds max_depth "
-                            f"{self.budget.max_depth}"
-                        ),
-                    }
-                )
-                continue
-
-            vuln_path = self._vuln_paths.get(vuln_id, "")
-            strategy = _RETEST_STRATEGIES[(attempt - 1) % len(_RETEST_STRATEGIES)]
-            retest_parents.add(key)
-            self._depths[idem_key] = depth
-            if idem_key not in self._emitted_stage5_set:
-                self._emitted_stage5_set.add(idem_key)
-                self._emitted_stage5_keys.append(idem_key)
-            retest_intents.append(
-                Intent(
-                    intent_id=self._next_intent_id(),
-                    run_id=self.run_id,
-                    kind="retest",
-                    stage=5,
-                    subject=Subject("vulnerability", vuln_id),
-                    idempotency_key=idem_key,
-                    inputs={
-                        "vuln_path": vuln_path,
-                        "strategy": strategy,
-                        "attempt": attempt,
-                        "parent_key": key,
-                        "depth": depth,
-                    },
-                    depends_on=(),
-                    priority=5,
-                    created_by="dynamic",
-                )
+            _try_enqueue_retest(
+                vuln_id=vuln_id,
+                vuln_path=self._vuln_paths.get(vuln_id, ""),
+                idem_key=idem_key,
+                attempt=attempt,
+                depth=self._depths.get(key, 0) + 1,
+                total_attempts=total_attempts,
+                strategy=_RETEST_STRATEGIES[(attempt - 1) % len(_RETEST_STRATEGIES)],
+                parent_key=key,
+                include_parent_in_suppression=True,
             )
 
         if retest_intents:
@@ -1566,8 +1491,7 @@ def resolve_fine_stages(raw: str | None = None) -> frozenset[int]:
         part = token.strip()
         if not part:
             continue
-        if part.startswith("stage"):
-            part = part[5:]
+        part = part.removeprefix("stage")
         try:
             stage = int(part)
         except ValueError:

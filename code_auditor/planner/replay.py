@@ -384,7 +384,7 @@ class ReplayPlanner:
             if raw_budget is None:
                 raw_budget = dec.get("budget_snapshot")
             parsed_budget = _parse_mapping(raw_budget)
-            budget_snapshot = parsed_budget if parsed_budget else None
+            budget_snapshot = parsed_budget or None
 
             reconstructed.append(
                 PlannerDecision(

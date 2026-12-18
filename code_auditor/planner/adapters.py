@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import inspect
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -21,6 +20,7 @@ from ..observations import load_sidecar_report
 from ..repos import cleanup_poc_worktree, ensure_poc_worktree
 from ..runtime_capabilities import require_stage56_execution
 from ..stage_runtime import ProgressReporter, StageProgress, stage_span
+from ..utils import callable_accepts_kwarg
 from .blackboard import RunBlackboard, RunContext
 from .intent import Intent
 from .policy import select_stage5_vulnerabilities
@@ -391,24 +391,9 @@ async def run_reproduce_stage(
         f"Reproducing {len(stage5_vuln_files)} vulnerabilities",
     ) as progress:
         if stage5_vuln_files:
-            sandbox_mode = sandbox_mode_from_flags(
-                cfg.sandbox_enabled, cfg.sandbox_network_enabled
+            cfg = await _prepare_stage5_environment(
+                cfg, shared_config=context.config
             )
-            require_stage56_execution(sandbox_mode, cfg.sandbox_runtime)
-        if (
-            stage5_vuln_files
-            and not context.config.sandbox_enabled
-            and context.config.poc_worktree is None
-        ):
-            worktree = await ensure_poc_worktree(
-                context.config.target, context.config.output_dir
-            )
-            context.config.poc_worktree = worktree
-            if cfg is not context.config:
-                if is_dataclass(cfg) and not isinstance(cfg, type):
-                    cfg = replace(cfg, poc_worktree=worktree)
-                else:
-                    cfg.poc_worktree = worktree
         stage5_reports = await context.ops.reproduce(
             stage5_vuln_files, cfg, context.checkpoint, progress=progress
         )
@@ -466,6 +451,49 @@ PIPELINE_ADAPTERS: dict[str, Callable[[RunContext], Awaitable[StageOutcome]]] = 
 }
 
 
+async def _prepare_stage5_environment(
+    cfg: AuditConfig,
+    *,
+    shared_config: AuditConfig | None = None,
+) -> AuditConfig:
+    """Validate Stage 5/6 runtime capability and ensure a non-sandbox PoC worktree."""
+    sandbox_mode = sandbox_mode_from_flags(
+        cfg.sandbox_enabled, cfg.sandbox_network_enabled
+    )
+    require_stage56_execution(sandbox_mode, cfg.sandbox_runtime)
+    if not cfg.sandbox_enabled and cfg.poc_worktree is None:
+        base = shared_config if shared_config is not None else cfg
+        worktree = base.poc_worktree
+        if worktree is None:
+            worktree = await ensure_poc_worktree(base.target, base.output_dir)
+            base.poc_worktree = worktree
+        if cfg is not base:
+            if is_dataclass(cfg) and not isinstance(cfg, type):
+                cfg = replace(cfg, poc_worktree=worktree)
+            else:
+                cfg.poc_worktree = worktree
+    return cfg
+
+
+async def _invoke_stage_adapter(
+    adapter: Callable[..., Awaitable[StageOutcome]],
+    intent: Intent,
+    context: RunContext,
+) -> WorkerReport:
+    cfg = _config_for_intent(context.config, intent)
+    if cfg is not context.config and callable_accepts_kwarg(adapter, "config"):
+        outcome = await adapter(context, config=cfg)
+    else:
+        outcome = await adapter(context)
+    return WorkerReport(
+        work_item_id=intent.idempotency_key,
+        intent_id=intent.intent_id,
+        status="ready",
+        detail=outcome.detail,
+        artifacts=outcome.artifacts,
+    )
+
+
 class StageWorker:
     def __init__(
         self, adapter: Callable[..., Awaitable[StageOutcome]]
@@ -473,18 +501,7 @@ class StageWorker:
         self._adapter = adapter
 
     async def __call__(self, intent: Intent, context: RunContext) -> WorkerReport:
-        cfg = _config_for_intent(context.config, intent)
-        if cfg is not context.config and _accepts_kwarg(self._adapter, "config"):
-            outcome = await self._adapter(context, config=cfg)
-        else:
-            outcome = await self._adapter(context)
-        return WorkerReport(
-            work_item_id=intent.idempotency_key,
-            intent_id=intent.intent_id,
-            status="ready",
-            detail=outcome.detail,
-            artifacts=outcome.artifacts,
-        )
+        return await _invoke_stage_adapter(self._adapter, intent, context)
 
 
 def build_workers() -> dict[str, StageWorker]:
@@ -575,24 +592,26 @@ class StageLifecycleCoordinator:
             )
         await entry.cm.__aexit__(None, None, None)
 
-    async def finish_prior_stages(self, stage: int) -> None:
+    async def _pop_active(
+        self, predicate: Callable[[int], bool] | None = None
+    ) -> list[_ActiveStage]:
         async with self._lock:
-            prior = sorted(s for s in self._active if s < stage)
-            entries = [self._active.pop(s) for s in prior]
-        for entry in entries:
+            stages = sorted(
+                s for s in self._active if predicate is None or predicate(s)
+            )
+            return [self._active.pop(s) for s in stages]
+
+    async def finish_prior_stages(self, stage: int) -> None:
+        for entry in await self._pop_active(lambda s: s < stage):
             await entry.cm.__aexit__(None, None, None)
 
     async def fail_all(self, exc: BaseException) -> None:
-        async with self._lock:
-            entries = [self._active.pop(s) for s in sorted(self._active)]
-        for entry in entries:
+        for entry in await self._pop_active():
             with suppress(BaseException):
                 await entry.cm.__aexit__(type(exc), exc, exc.__traceback__)
 
     async def close_all(self) -> None:
-        async with self._lock:
-            entries = [self._active.pop(s) for s in sorted(self._active)]
-        for entry in entries:
+        for entry in await self._pop_active():
             await entry.cm.__aexit__(None, None, None)
 
     async def ensure_stage5_environment(self) -> None:
@@ -601,15 +620,7 @@ class StageLifecycleCoordinator:
         async with self.poc_worktree_lock:
             if self.stage56_checked:
                 return
-            config = self._context.config
-            sandbox_mode = sandbox_mode_from_flags(
-                config.sandbox_enabled, config.sandbox_network_enabled
-            )
-            require_stage56_execution(sandbox_mode, config.sandbox_runtime)
-            if not config.sandbox_enabled and config.poc_worktree is None:
-                config.poc_worktree = await ensure_poc_worktree(
-                    config.target, config.output_dir
-                )
+            await _prepare_stage5_environment(self._context.config)
             self.stage56_checked = True
 
 
@@ -624,22 +635,6 @@ class FineStageWorker:
 
     async def __call__(self, intent: Intent, context: RunContext) -> WorkerReport:
         return await self._handler(intent, context)
-
-
-def _accepts_kwarg(fn: Any, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind is inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == name and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
 
 
 def _load_stage_sidecar(
@@ -658,76 +653,90 @@ def _load_stage_sidecar(
     return tuple(normalized_obs), tuple(dict(fu) for fu in followups)
 
 
-def build_fine_workers(
-    context: RunContext,
-    coordinator: StageLifecycleCoordinator,
-    blackboard: RunBlackboard,
-    fine_stages: frozenset[int] = frozenset({3, 4, 5}),
-) -> dict[str, FineStageWorker]:
-    """Build worker map for ``FineGrainedPlanner`` supporting mixed fine/coarse stages."""
-    del context  # workers receive RunContext per call via Scheduler
+class _FineWorkerSet:
+    """Flat handler suite bound to a run's lifecycle coordinator and blackboard."""
 
-    def _wrap_coarse(
+    def __init__(
+        self,
+        coordinator: StageLifecycleCoordinator,
+        blackboard: RunBlackboard,
+    ) -> None:
+        self._coordinator = coordinator
+        self._blackboard = blackboard
+
+    def wrap_coarse(
+        self,
         stage: int,
         adapter: Callable[..., Awaitable[StageOutcome]],
         *,
         prepare: Callable[[RunContext], None] | None = None,
     ) -> FineStageWorker:
         async def _run(intent: Intent, ctx: RunContext) -> WorkerReport:
-            await coordinator.finish_prior_stages(stage)
+            await self._coordinator.finish_prior_stages(stage)
             if prepare is not None:
                 prepare(ctx)
-            cfg = _config_for_intent(ctx.config, intent)
-            if cfg is not ctx.config and _accepts_kwarg(adapter, "config"):
-                outcome = await adapter(ctx, config=cfg)
-            else:
-                outcome = await adapter(ctx)
-            return WorkerReport(
-                work_item_id=intent.idempotency_key,
-                intent_id=intent.intent_id,
-                status="ready",
-                detail=outcome.detail,
-                artifacts=outcome.artifacts,
-            )
+            return await _invoke_stage_adapter(adapter, intent, ctx)
 
         return FineStageWorker(_run)
 
-    async def _hunt_item(intent: Intent, ctx: RunContext) -> WorkerReport:
-        await coordinator.finish_prior_stages(3)
-        au_path = str(intent.inputs.get("au_path") or "")
-        au_id = intent.subject.id or Path(au_path).stem
-        unit_index = int(intent.inputs.get("unit_index", 0) or 0)
-        total_units = int(intent.inputs.get("total_units", 0) or 0)
-        await coordinator.ensure_started(
-            3,
-            total_units or 1,
-            f"Discovering bugs across {total_units or 1} AUs",
-        )
-        cfg = _config_for_intent(ctx.config, intent)
-        hunt_op = ctx.ops.hunt_unit or default_hunt_unit
-        findings = await hunt_op(
-            au_path, unit_index, total_units, cfg, ctx.checkpoint
-        )
+    async def _run_stage3_hunt(
+        self,
+        intent: Intent,
+        ctx: RunContext,
+        *,
+        au_path: str,
+        sidecar_stem: str,
+        detail_prefix: str,
+    ) -> WorkerReport:
+        findings: list[str] = []
+        if au_path:
+            cfg = _config_for_intent(ctx.config, intent)
+            hunt_op = ctx.ops.hunt_unit or default_hunt_unit
+            findings = await hunt_op(
+                au_path,
+                int(intent.inputs.get("unit_index", 0) or 0),
+                int(intent.inputs.get("total_units", 0) or 0),
+                cfg,
+                ctx.checkpoint,
+            )
         observations, followups = _load_stage_sidecar(
             ctx.config.output_dir,
             "stage3-observations",
-            au_id,
+            sidecar_stem,
             intent.idempotency_key,
         )
-        await coordinator.record_item_done(3)
+        await self._coordinator.record_item_done(3)
         return WorkerReport(
             work_item_id=intent.idempotency_key,
             intent_id=intent.intent_id,
             status="ready",
-            detail=f"{au_id}: {len(findings)} findings",
+            detail=f"{detail_prefix}: {len(findings)} findings",
             artifacts=tuple(findings),
             observations=observations,
             followups=followups,
         )
 
-    async def _followup_item(intent: Intent, ctx: RunContext) -> WorkerReport:
-        await coordinator.finish_prior_stages(3)
-        await coordinator.ensure_started(
+    async def hunt_item(self, intent: Intent, ctx: RunContext) -> WorkerReport:
+        await self._coordinator.finish_prior_stages(3)
+        au_path = str(intent.inputs.get("au_path") or "")
+        au_id = intent.subject.id or Path(au_path).stem
+        total_units = int(intent.inputs.get("total_units", 0) or 0)
+        await self._coordinator.ensure_started(
+            3,
+            total_units or 1,
+            f"Discovering bugs across {total_units or 1} AUs",
+        )
+        return await self._run_stage3_hunt(
+            intent,
+            ctx,
+            au_path=au_path,
+            sidecar_stem=au_id,
+            detail_prefix=au_id,
+        )
+
+    async def followup_item(self, intent: Intent, ctx: RunContext) -> WorkerReport:
+        await self._coordinator.finish_prior_stages(3)
+        await self._coordinator.ensure_started(
             3, 1, "Discovering bugs across analysis units"
         )
         if intent.kind == "split_au":
@@ -748,7 +757,7 @@ def build_fine_workers(
                 intent.subject.id,
                 intent.idempotency_key,
             )
-            await coordinator.record_item_done(3)
+            await self._coordinator.record_item_done(3)
             if child_au_paths:
                 return WorkerReport(
                     work_item_id=intent.idempotency_key,
@@ -776,36 +785,16 @@ def build_fine_workers(
             )
 
         au_path = str(intent.inputs.get("au_path") or "")
-        findings: list[str] = []
-        if au_path:
-            cfg = _config_for_intent(ctx.config, intent)
-            hunt_op = ctx.ops.hunt_unit or default_hunt_unit
-            findings = await hunt_op(
-                au_path,
-                int(intent.inputs.get("unit_index", 0) or 0),
-                int(intent.inputs.get("total_units", 0) or 0),
-                cfg,
-                ctx.checkpoint,
-            )
-        observations, followups = _load_stage_sidecar(
-            ctx.config.output_dir,
-            "stage3-observations",
-            intent.subject.id,
-            intent.idempotency_key,
-        )
-        await coordinator.record_item_done(3)
-        return WorkerReport(
-            work_item_id=intent.idempotency_key,
-            intent_id=intent.intent_id,
-            status="ready",
-            detail=f"{intent.kind} {intent.subject.id}: {len(findings)} findings",
-            artifacts=tuple(findings),
-            observations=observations,
-            followups=followups,
+        return await self._run_stage3_hunt(
+            intent,
+            ctx,
+            au_path=au_path,
+            sidecar_stem=intent.subject.id,
+            detail_prefix=f"{intent.kind} {intent.subject.id}",
         )
 
-    async def _evaluate_item(intent: Intent, ctx: RunContext) -> WorkerReport:
-        await coordinator.finish_prior_stages(4)
+    async def evaluate_item(self, intent: Intent, ctx: RunContext) -> WorkerReport:
+        await self._coordinator.finish_prior_stages(4)
         finding_path = str(intent.inputs.get("finding_path") or "").strip()
         variant_id = str(intent.inputs.get("variant_id") or "").strip()
         finding_name = (
@@ -813,8 +802,8 @@ def build_fine_workers(
             or variant_id
             or intent.subject.id
         )
-        total_findings = len(blackboard.view().artifacts_for_stage(3)) or 1
-        await coordinator.ensure_started(
+        total_findings = len(self._blackboard.view().artifacts_for_stage(3)) or 1
+        await self._coordinator.ensure_started(
             4, total_findings, f"Evaluating {total_findings} findings"
         )
         if finding_path:
@@ -838,7 +827,7 @@ def build_fine_workers(
             sidecar_stem,
             intent.idempotency_key,
         )
-        await coordinator.record_item_done(4)
+        await self._coordinator.record_item_done(4)
         if pending_path is None:
             return WorkerReport(
                 work_item_id=intent.idempotency_key,
@@ -858,9 +847,9 @@ def build_fine_workers(
             followups=followups,
         )
 
-    async def _dedupe_stage4(intent: Intent, ctx: RunContext) -> WorkerReport:
-        await coordinator.finish_prior_stages(4)
-        pending_files = list(blackboard.view().artifacts_for_stage(4))
+    async def dedupe_stage4(self, intent: Intent, ctx: RunContext) -> WorkerReport:
+        await self._coordinator.finish_prior_stages(4)
+        pending_files = list(self._blackboard.view().artifacts_for_stage(4))
         seen = set(pending_files)
         pending_dir = Path(stage4_paths(ctx.config.output_dir)["pending"])
         for finding_path in intent.inputs.get("finding_paths") or ():
@@ -868,13 +857,13 @@ def build_fine_workers(
             if candidate.is_file() and str(candidate) not in seen:
                 seen.add(str(candidate))
                 pending_files.append(str(candidate))
-        await coordinator.ensure_started(
+        await self._coordinator.ensure_started(
             4, len(pending_files), "Semantically deduplicating confirmed findings"
         )
         cfg = _config_for_intent(ctx.config, intent)
         dedupe_op = ctx.ops.dedupe_stage4 or default_dedupe_stage4
         vuln_files = await dedupe_op(pending_files, cfg, ctx.checkpoint)
-        await coordinator.finish_stage(
+        await self._coordinator.finish_stage(
             4,
             detail=f"{len(vuln_files)} representative vulnerabilities after semantic dedupe",
         )
@@ -886,62 +875,49 @@ def build_fine_workers(
             artifacts=tuple(vuln_files),
         )
 
-    async def _reproduce_item(intent: Intent, ctx: RunContext) -> WorkerReport:
-        await coordinator.finish_prior_stages(5)
+    async def _run_stage5_item(
+        self, intent: Intent, ctx: RunContext, *, is_retest: bool
+    ) -> WorkerReport:
+        await self._coordinator.finish_prior_stages(5)
         vuln_path = str(intent.inputs.get("vuln_path") or "")
         vuln_id = intent.subject.id or Path(vuln_path).stem
-        view = blackboard.view()
+        view = self._blackboard.view()
         total_vulns = (
             len(view.artifacts_by_key.get("stage4:dedupe") or view.artifacts_for_stage(4))
             or 1
         )
-        await coordinator.ensure_started(
+        await self._coordinator.ensure_started(
             5, total_vulns, f"Reproducing {total_vulns} vulnerabilities"
         )
-        await coordinator.ensure_stage5_environment()
+        await self._coordinator.ensure_stage5_environment()
         cfg = _config_for_intent(ctx.config, intent)
         repro_op = ctx.ops.reproduce_vuln or default_reproduce_vuln
-        report_path = await repro_op(vuln_path, cfg, ctx.checkpoint)
-        await coordinator.record_item_done(5)
-        if report_path is None:
-            return WorkerReport(
-                work_item_id=intent.idempotency_key,
-                intent_id=intent.intent_id,
-                status="dropped",
-                detail=f"{vuln_id} not reproduced",
-            )
-        return WorkerReport(
-            work_item_id=intent.idempotency_key,
-            intent_id=intent.intent_id,
-            status="ready",
-            detail=f"reproduced {vuln_id}",
-            artifacts=(report_path,),
-        )
-
-    async def _retest_item(intent: Intent, ctx: RunContext) -> WorkerReport:
-        await coordinator.finish_prior_stages(5)
-        vuln_path = str(intent.inputs.get("vuln_path") or "")
-        vuln_id = intent.subject.id or Path(vuln_path).stem
-        strategy = str(intent.inputs.get("strategy") or "").strip()
-        attempt = intent.inputs.get("attempt")
-        view = blackboard.view()
-        total_vulns = (
-            len(view.artifacts_by_key.get("stage4:dedupe") or view.artifacts_for_stage(4))
-            or 1
-        )
-        await coordinator.ensure_started(
-            5, total_vulns, f"Reproducing {total_vulns} vulnerabilities"
-        )
-        await coordinator.ensure_stage5_environment()
-        cfg = _config_for_intent(ctx.config, intent)
-        repro_op = ctx.ops.reproduce_vuln or default_reproduce_vuln
-        if strategy and _accepts_kwarg(repro_op, "strategy"):
+        strategy = str(intent.inputs.get("strategy") or "").strip() if is_retest else ""
+        if is_retest and strategy and callable_accepts_kwarg(repro_op, "strategy"):
             report_path = await cast(Any, repro_op)(
                 vuln_path, cfg, ctx.checkpoint, strategy=strategy
             )
         else:
             report_path = await repro_op(vuln_path, cfg, ctx.checkpoint)
-        await coordinator.record_item_done(5)
+        await self._coordinator.record_item_done(5)
+
+        if not is_retest:
+            if report_path is None:
+                return WorkerReport(
+                    work_item_id=intent.idempotency_key,
+                    intent_id=intent.intent_id,
+                    status="dropped",
+                    detail=f"{vuln_id} not reproduced",
+                )
+            return WorkerReport(
+                work_item_id=intent.idempotency_key,
+                intent_id=intent.intent_id,
+                status="ready",
+                detail=f"reproduced {vuln_id}",
+                artifacts=(report_path,),
+            )
+
+        attempt = intent.inputs.get("attempt")
         if attempt is not None:
             suffix = f" (attempt {attempt}{f', {strategy}' if strategy else ''})"
         elif strategy:
@@ -963,54 +939,69 @@ def build_fine_workers(
             artifacts=(report_path,),
         )
 
-    def _prepare_coarse_evaluate(ctx: RunContext) -> None:
-        if not ctx.bug_files:
-            ctx.bug_files = list(blackboard.view().artifacts_for_stage(3))
+    async def reproduce_item(self, intent: Intent, ctx: RunContext) -> WorkerReport:
+        return await self._run_stage5_item(intent, ctx, is_retest=False)
 
-    def _prepare_coarse_reproduce(ctx: RunContext) -> None:
+    async def retest_item(self, intent: Intent, ctx: RunContext) -> WorkerReport:
+        return await self._run_stage5_item(intent, ctx, is_retest=True)
+
+    def prepare_coarse_evaluate(self, ctx: RunContext) -> None:
+        if not ctx.bug_files:
+            ctx.bug_files = list(self._blackboard.view().artifacts_for_stage(3))
+
+    def prepare_coarse_reproduce(self, ctx: RunContext) -> None:
         if not ctx.vuln_files:
-            view = blackboard.view()
+            view = self._blackboard.view()
             ctx.vuln_files = list(
                 view.artifacts_by_key.get("stage4:dedupe")
                 or view.artifacts_for_stage(4)
             )
 
-    def _prepare_disclose(ctx: RunContext) -> None:
+    def prepare_disclose(self, ctx: RunContext) -> None:
         if not ctx.stage5_reports:
-            ctx.stage5_reports = list(blackboard.view().artifacts_for_stage(5))
+            ctx.stage5_reports = list(self._blackboard.view().artifacts_for_stage(5))
 
-    workers: dict[str, FineStageWorker] = {
-        "setup": _wrap_coarse(0, run_setup_stage),
-        "context": _wrap_coarse(1, run_context_stage),
-        "decompose": _wrap_coarse(2, run_decompose_stage),
+
+def build_fine_workers(
+    context: RunContext,
+    coordinator: StageLifecycleCoordinator,
+    blackboard: RunBlackboard,
+    fine_stages: frozenset[int] = frozenset({3, 4, 5}),
+) -> dict[str, FineStageWorker]:
+    """Build worker map for ``FineGrainedPlanner`` supporting mixed fine/coarse stages."""
+    del context  # workers receive RunContext per call via Scheduler
+    suite = _FineWorkerSet(coordinator, blackboard)
+    return {
+        "setup": suite.wrap_coarse(0, run_setup_stage),
+        "context": suite.wrap_coarse(1, run_context_stage),
+        "decompose": suite.wrap_coarse(2, run_decompose_stage),
         "hunt": (
-            FineStageWorker(_hunt_item)
+            FineStageWorker(suite.hunt_item)
             if 3 in fine_stages
-            else _wrap_coarse(3, run_hunt_stage)
+            else suite.wrap_coarse(3, run_hunt_stage)
         ),
-        "trace_flow": FineStageWorker(_followup_item),
-        "split_au": FineStageWorker(_followup_item),
+        "trace_flow": FineStageWorker(suite.followup_item),
+        "split_au": FineStageWorker(suite.followup_item),
         "evaluate": (
-            FineStageWorker(_evaluate_item)
+            FineStageWorker(suite.evaluate_item)
             if 4 in fine_stages
-            else _wrap_coarse(
-                4, run_evaluate_stage, prepare=_prepare_coarse_evaluate
+            else suite.wrap_coarse(
+                4, run_evaluate_stage, prepare=suite.prepare_coarse_evaluate
             )
         ),
-        "dedupe": FineStageWorker(_dedupe_stage4),
+        "dedupe": FineStageWorker(suite.dedupe_stage4),
         "reproduce": (
-            FineStageWorker(_reproduce_item)
+            FineStageWorker(suite.reproduce_item)
             if 5 in fine_stages
-            else _wrap_coarse(
-                5, run_reproduce_stage, prepare=_prepare_coarse_reproduce
+            else suite.wrap_coarse(
+                5, run_reproduce_stage, prepare=suite.prepare_coarse_reproduce
             )
         ),
-        "retest": FineStageWorker(_retest_item),
-        "disclose": _wrap_coarse(
-            6, run_disclose_stage, prepare=_prepare_disclose
+        "retest": FineStageWorker(suite.retest_item),
+        "disclose": suite.wrap_coarse(
+            6, run_disclose_stage, prepare=suite.prepare_disclose
         ),
     }
-    return workers
 
 
 async def finish_audit(context: RunContext) -> None:

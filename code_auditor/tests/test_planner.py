@@ -349,6 +349,7 @@ def _config(tmp_path: Path, name: str) -> AuditConfig:
     return AuditConfig(
         target=str(tmp_path / "src"),
         output_dir=str(tmp_path / name),
+        sandbox_enabled=False,
         resume=False,
         trajectory_enabled=False,
     )

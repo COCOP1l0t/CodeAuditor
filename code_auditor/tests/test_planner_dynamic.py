@@ -56,6 +56,7 @@ def _config(
     return AuditConfig(
         target=str(tmp_path / "src"),
         output_dir=str(tmp_path / name),
+        sandbox_enabled=False,
         max_parallel=max_parallel,
         target_au_count=target_au_count,
         resume=False,

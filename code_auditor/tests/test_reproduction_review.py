@@ -8,6 +8,7 @@ import pytest
 
 from code_auditor import reproduction_review
 from code_auditor.config import AuditConfig, ValidationIssue
+from code_auditor.secure_fs import private_file_is_secure
 
 
 @pytest.mark.asyncio
@@ -67,7 +68,10 @@ async def test_local_reproduction_review_normalizes_disclosure_draft(
     monkeypatch.setattr(reproduction_review, "run_agent", fake_run_agent)
     def validate_secured_draft(path: str) -> list[ValidationIssue]:
         manifest = Path(path) / "retain-manifest.json"
-        assert manifest.stat().st_mode & 0o777 == 0o600
+        if os.name == "nt":
+            assert private_file_is_secure(manifest)
+        else:
+            assert manifest.stat().st_mode & 0o777 == 0o600
         return []
 
     monkeypatch.setattr(
